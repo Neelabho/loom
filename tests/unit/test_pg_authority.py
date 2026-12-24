@@ -37,7 +37,7 @@ from server.memory.app import pg_admission
 from server.memory.domain.fact_scope import EVERYWHERE_KEY
 from server.memory.domain.redaction_lineage import REDACTED_VALUE
 from server.memory.domain.search_types import hit_row_key
-from server.memory.store import pg_memory
+from server.memory.store import pg_held_admission, pg_memory
 from server.memory.store.pg_publish import ClaimExpired
 from server.memory.store.rows import MemoryRow, _hydrate, identity_key
 from tests.unit._pg_tables import migrated_sql
@@ -4134,6 +4134,7 @@ async def test_a_high_update_is_fenced_only_when_its_commit_may_have_landed(
             None,
             searchable=True,
             high=True,
+            overwrites_held=True,
             record=_never,
             op="memory.update",
             own=True,
@@ -4175,6 +4176,7 @@ async def test_a_commit_that_may_have_landed_keeps_its_error_when_its_fence_fail
             None,
             searchable=True,
             high=True,
+            overwrites_held=True,
             record=_never,
             op="memory.update",
             own=True,
@@ -4219,6 +4221,7 @@ async def test_a_high_update_cancelled_while_publishing_is_recorded_and_fenced(
             None,
             searchable=True,
             high=True,
+            overwrites_held=True,
             record=_record,
             op="memory.update",
             own=True,
@@ -4275,6 +4278,7 @@ async def test_a_committed_revision_is_recorded_once_and_its_fence_never_its_ans
         None,
         searchable=True,
         high=high,
+        overwrites_held=True,
         record=_record,
         op="memory.update_by_id",
         own=True,
@@ -4295,7 +4299,9 @@ async def test_an_update_over_a_moved_head_or_policy_answers_contended(
 
     monkeypatch.setattr(pg_publish, "commit", _commit)
     with pytest.raises(pg_memory.AdmissionContendedError):
-        await update._commit_revision(SimpleNamespace(), _row("k"), [], None, own=True)
+        await update._commit_revision(
+            SimpleNamespace(), _row("k"), [], None, overwrites_held=True, own=True
+        )
 
 
 async def test_a_revision_commits_its_document_and_returns_a_pending_publication(
@@ -4319,10 +4325,10 @@ async def test_a_revision_commits_its_document_and_returns_a_pending_publication
 
     emb = [{"version": 1, "embedding": [0.1]}]
     monkeypatch.setattr(pg_publish, "commit", _commit)
-    assert (
-        await update._commit_revision(SimpleNamespace(), _row("k"), emb, None, own=True)
-        is committed
+    revision = await update._commit_revision(
+        SimpleNamespace(), _row("k"), emb, None, overwrites_held=True, own=True
     )
+    assert revision is committed
     assert sent == [(emb, True)]  # the caller's revision commits its idempotency key
     monkeypatch.setattr(pg_publish, "publish", _published)
     assert await update._publish_revision(committed) is None  # type: ignore[arg-type]
@@ -6965,7 +6971,7 @@ async def test_a_restore_leaves_out_the_memories_whose_erasure_evidence_is_kept(
     monkeypatch.setattr(pg, "enabled", lambda: True)
     assert await snapshot_rows.without_erased("o", "n", [kept, erased]) == ([kept], 1)
     with pytest.raises(PreconditionFailedError, match="restore it again"):
-        await snapshot_rows.insert_version_rows([{}], ch=None)
+        await snapshot_rows.insert_version_rows([_row("k")], ch=None)
 
 
 @pytest.mark.parametrize("confidence", [float("nan"), float("inf"), 1e39])
@@ -6998,7 +7004,9 @@ async def test_a_restore_commits_in_batches_and_leaves_a_pending_rest_to_the_wor
 
     monkeypatch.setattr(blacklist_guard, "enforce_rows", checked)
 
-    async def _insert(rows: Any, *, ch: Any, publish_now: bool = True, policy: Any) -> int:
+    async def _insert(
+        rows: Any, *, ch: Any, publish_now: bool = True, policy: Any, **_: Any
+    ) -> int:
         assert policy == checked_policy, "every batch keeps the policy checked for the payload"
         calls.append((len(rows), publish_now))
         if len(calls) == 2:
@@ -7008,7 +7016,8 @@ async def test_a_restore_commits_in_batches_and_leaves_a_pending_rest_to_the_wor
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(settings, "pg_restore_batch_rows", 2)
     monkeypatch.setattr(snapshot_rows.store, "insert_memory_versions", _insert)
-    assert await snapshot_rows.insert_version_rows([{}] * 7, ch=None) == (True, [])
+    rows = [_row(f"k{i}") for i in range(7)]
+    assert await snapshot_rows.insert_version_rows(rows, ch=None) == (True, [])
     assert calls == [(2, True), (2, True), (2, False), (1, False)]
 
 
@@ -7034,7 +7043,7 @@ async def test_an_erasure_between_batches_refuses_the_batch_it_meets(
     monkeypatch.setattr(settings, "pg_restore_batch_rows", 2)
     monkeypatch.setattr(snapshot_rows.store, "insert_memory_versions", _commit)
     with pytest.raises(PreconditionFailedError):
-        await snapshot_rows.insert_version_rows([{}] * 6, ch=None)
+        await snapshot_rows.insert_version_rows([_row(f"k{i}") for i in range(6)], ch=None)
     assert tried == [2, 2]
 
 
@@ -7767,7 +7776,14 @@ async def test_an_update_whose_retirement_fails(
     row |= {"user_id": "-", "session_id": "-"}
     existing = SimpleNamespace(memory_type="semantic", sensitivity="")
     args = (existing, row, [], None, None)
-    kw = {"searchable": False, "high": False, "record": _ok, "op": "memory.update", "own": True}
+    kw = {
+        "searchable": False,
+        "high": False,
+        "overwrites_held": True,
+        "record": _ok,
+        "op": "memory.update",
+        "own": True,
+    }
     if authority == "postgres":
         pending = await update._land_revision(*args, **kw)
         assert isinstance(pending, pg_lease.PublicationPending)
@@ -7837,10 +7853,12 @@ async def test_an_expiry_pass_leaves_a_moved_head_for_the_next_one(
         *,
         ch: Any,
         exact: bool,
+        carry_held: bool,
         on_commit: Any,
         landed: Any,
     ) -> None:
-        assert exact
+        # The first commit and its retry: the writes they carry keep the expiry they kept.
+        assert exact and carry_held and pg_held_admission._expiring.get() == ""
         batches.append([r["memory_key"] for r in rows])
         if any(r["memory_key"] == "moved" for r in rows):
             raise pg_memory.AdmissionContendedError("the memory changed while it was read")
@@ -7885,10 +7903,12 @@ async def test_an_expiry_batch_refused_again_is_left_whole_for_the_next_pass(
         *,
         ch: Any,
         exact: bool,
+        carry_held: bool,
         on_commit: Any,
         landed: Any,
     ) -> None:
-        assert exact
+        # The first commit and its retry: the writes they carry keep the expiry they kept.
+        assert exact and carry_held and pg_held_admission._expiring.get() == ""
         raise pg_memory.AdmissionContendedError("the memory changed while it was read")
 
     def _row(key: str, *, redacted: bool = False) -> Any:
@@ -8813,6 +8833,8 @@ async def test_a_commit_owes_the_retirement_from_the_head_it_locks(
                     "content_key": CONTENT_KEY,
                 }
                 return [{**head_read, "seq": 5, "generations": [5]}]
+            if sql == pg_memory._LOCK_GENERATIONS:  # a row of the head's value carries
+                return [{"org": "o", "scope": "n", "generation": 5}]
             return [{"written": True, "idempotency_held": False, "org": None}]
 
         async def fetchval(self, sql: str, *args: Any) -> bool:
@@ -9494,6 +9516,7 @@ async def test_a_commits_audit_row_names_the_caller_not_the_rows_earlier_writer(
 
     async def _commit_versions(rows: Any, audit_rows: Any, **_: Any) -> Any:
         audits.extend(audit_rows)
+        return pg_memory.Committed(rows=rows, audits=audit_rows, seqs=[], targets=[])
 
     # The memory protection judges a tombstone too, so the commit takes the generations.
     monkeypatch.setattr(pg_memory, "policy_generations", AsyncMock(return_value={}))
@@ -9523,6 +9546,7 @@ async def test_a_commit_is_accepted_once_it_returns_and_a_refused_one_is_not(
     async def _commit_versions(*_a: Any, **_k: Any) -> Any:
         if refused:
             raise pg.PostgresUnavailableError("the commit was refused")
+        return pg_memory.Committed(rows=[], audits=[], seqs=[], targets=[])
 
     monkeypatch.setattr(pg_memory, "policy_generations", AsyncMock(return_value={}))
     monkeypatch.setattr(pg_memory, "commit_versions", _commit_versions)
@@ -10353,6 +10377,7 @@ async def test_a_bulk_batch_writing_a_key_twice_owes_a_document_only_for_its_emb
     first, last = key | {"memory_key": "k", "version": 1}, key | {"memory_key": "k", "version": 2}
     state = SimpleNamespace(
         strict_append=False,
+        review=False,
         memory_rows=[first, last],
         embedding_rows=[
             r | {"embedding": [0.1]} for r in ([first, last] if both_embedded else [last])
@@ -10426,6 +10451,7 @@ async def test_a_bulk_commit_judges_its_gap_against_its_verdicts_peers_and_write
     monkeypatch.setattr(pg_admission, "gap_is_clear", _gap_is_clear)
     state = SimpleNamespace(
         strict_append=False,
+        review=False,
         memory_rows=[_row("mine", user_id="bob", content_sha256="a")],
         embedding_rows=[],
         existing_rows={},

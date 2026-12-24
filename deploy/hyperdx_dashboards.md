@@ -500,6 +500,9 @@ identical to one receiving no traffic. A body refused with a `ValidationError`
 counts `rejected` at the same boundary, and a write to a memory a person
 protects (`MemoryProtectedError`) counts `protected` there.
 
+A held write counts `held` once, when it is held: the outcome of its admission
+is not counted again, and `memory.held_status` answers it.
+
 `created` vs `updated` cannot be read off the response: `memory_id` is reused
 when a row already exists for that key, so both shapes return an identical
 `MemorySetOutput`. The handler captures `had_existing_row` before the merge

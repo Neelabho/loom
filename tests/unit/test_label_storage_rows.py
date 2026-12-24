@@ -322,6 +322,7 @@ async def test_a_labelled_write_that_merges_into_a_target_row_adds_nothing_to_it
         memory_id="new",
         stored_apart=label is not None,
         noted=Noted([], None),
+        replay=False,
     )
     result = SimpleNamespace(existing_memory_id="m1", merge_scope="", peers=[], refines=[])
     out = await set_commit._set_merge(w, None, None, result, [])  # type: ignore[arg-type]

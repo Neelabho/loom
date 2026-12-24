@@ -10,7 +10,8 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
-from collections.abc import Awaitable, Callable, Collection, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequence
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, NamedTuple
 
@@ -959,13 +960,62 @@ def _held_key(input: MemoryGetInput | MemoryDeleteInput) -> HeldKey:
     return HeldKey(input.org, input.namespace, input.memory_key, input.user_id, session)
 
 
-async def _forget_held_without_head(key: HeldKey) -> int:
-    """A delete that named no version and found no head of the user's key (none at all, or
-    only the caller's own kept row) forgets the writes held to that key (`pg_held.forget`):
-    how many."""
-    if not pg.enabled():
-        return 0
-    return await pg_held.forget(key, actor=_member_actor())
+class _Lookup(NamedTuple):
+    """What memory.delete read of the key (`_delete_lookup`)."""
+
+    pair: Pair[Any]  # the key's versions under the served version's identity
+    existing: Any  # the version the caller is served, None for none
+    unserved: list[Any]  # the live versions it is not served, but a kept one
+    asked: Any  # the identity it read those under
+    widened: bool  # whether it looked again under any agent
+    served_kept: bool  # whether `existing` is a person's kept version (`Pair.serves_kept`)
+
+
+async def _delete_lookup(
+    identity: Any, memory_key: str, scope: ReadFilters, *, widen: bool
+) -> _Lookup:
+    """The key's versions under the target and its derived shadow, read under `identity`:
+    the caller deletes the one it is served, its own writes included, and the rest but a
+    kept version go with it unannounced. Over the wire, a caller that reads as a person
+    deletes its own kept row of the key too, which only a read that carries `own_kept`
+    serves (`per_item_scope._reads_back_own_saves`, `_own_kept_row`): the row is that
+    caller's own write. With `widen`, a miss looks again under any agent of the deleter's
+    user, in any session, over the versions served alone."""
+    import server.memory.store as memory_repo
+    from server.observability.otel import traced
+
+    own = writer_actor() or ""
+    with traced("ch.query.memory.precheck", op="tombstone_lookup"):
+        # A strong read: a delete right after a set must not no-op on a replica lag miss.
+        pair = await labels.key_pair(identity, memory_key, scope=scope, own_actor=own)
+    # A kept version is its person's: a delete served none never removes one unseen.
+    existing, unserved, asked = pair.served, list(pair.unserved()), identity
+    served_kept = pair.serves_kept
+    widened = existing is None and widen
+    if widened:
+        wide = memory_repo.Identity(
+            org=identity.org,
+            namespace=identity.namespace,
+            agent="*",
+            user_id=identity.user_id,
+            session_id="*",
+        )
+        pair = await labels.key_pair(wide, memory_key, scope=scope, own_actor=own)
+        # '-' opens the wide form's user axis; another user's row is not ours.
+        ours = [r for r in pair.unserved() if same_user(r, identity)]
+        existing, served_kept = pair.served, pair.serves_kept
+        if existing is not None and not same_user(existing, identity):
+            existing = None
+        unserved, asked = _distinct_heads([*unserved, *ours]), wide
+    held_by = None if existing is None else _identity_of(existing)
+    if served_kept:
+        # A kept version goes alone: no other version of its key is read to go with it.
+        pair = _ALONE
+    elif held_by is not None and held_by != identity:
+        # A read under the wildcard agent holds one head a name, maybe another identity's:
+        # the versions the delete removes with the served one are its identity's.
+        pair = await labels.key_pair(held_by, memory_key, scope=scope, own_actor=own)
+    return _Lookup(pair, existing, unserved, asked, widened, served_kept)
 
 
 def _held_forget(existing: Any, key: HeldKey, deletes_key: bool, *, kept: bool) -> HeldForget:
@@ -1446,7 +1496,8 @@ async def handle_memory_delete(
     instead of it when that user holds no row the caller is served, whether or not the
     client made the call on its own (`X-Loom-Read: automatic`). That row is a kept version,
     so it goes alone, as above. When the user holds no row the caller is served, the delete
-    first takes the versions of the user's key the caller is not served, as a delete of a
+    raises the kept row's refusals, then takes the versions of the user's key the caller is
+    not served and the writes held to that key, and reads the key again, as a delete of a
     missing key does, so the kept row's removal judges the key, and the summaries that cite
     it, once by what stays. A delete made in process (the forget step of
     memory.set_from_messages, a session's superseded procedures, memory.apply) reaches no
@@ -1457,7 +1508,6 @@ async def handle_memory_delete(
     sent, so a caller reads one as nothing removed (`pipeline._refused`).
     """
     import server.memory.store as memory_repo
-    from server.observability.otel import traced
 
     identity = memory_repo.Identity(
         org=input.org,
@@ -1469,90 +1519,80 @@ async def handle_memory_delete(
     delete_scope = user_scope(input.user_id)
     if delete_scope is None:
         return _nothing_deleted(input.user_id)
-    # The key's versions under the target and its derived shadow: the caller deletes the
-    # one it is served, its own writes included, and the rest but a kept version go with it
-    # unannounced. Over the wire, a caller that reads as a person deletes its own kept row
-    # of the key too, which only a read that carries `own_kept` serves
-    # (`per_item_scope._reads_back_own_saves`, `_own_kept_row`): the row is that caller's
-    # own write.
-    own = writer_actor() or ""
-    with traced("ch.query.memory.precheck", op="tombstone_lookup"):
-        # A strong read: a delete right after a set must not no-op on a replica lag miss.
-        pair = await labels.key_pair(identity, input.memory_key, scope=delete_scope, own_actor=own)
-    # A kept version is its person's: a delete served none never removes one unseen.
-    existing, unserved, asked = pair.served, list(pair.unserved()), identity
-    served_kept = pair.serves_kept
+    # A delete names a key, not the identity that wrote it (hooks write under their own
+    # agent/session; a chat client deleting the key holds another), and an exact-identity
+    # miss would read as success: it looks namespace-wide.
+    versioned = expected_version is not None
+    widen = identity.agent != "*" and not versioned
+    found = await _delete_lookup(identity, input.memory_key, delete_scope, widen=widen)
     # Whether it deletes the key as such, whose held writes go too (`HeldForget`).
-    deletes_key = identity.agent == "*"
+    deletes_key = identity.agent == "*" or found.widened
     key = _held_key(input)  # the held writes to the key, in the sessions the lookups read
-    if existing is None and identity.agent != "*" and expected_version is None:
-        # A delete names a key, not the identity that wrote it (hooks write under their own
-        # agent/session; a chat client deleting the key holds another), and an exact-identity
-        # miss would read as success. Look namespace-wide, over the versions served alone.
-        deletes_key = True
-        wide = memory_repo.Identity(
-            org=input.org,
-            namespace=input.namespace,
-            agent="*",
-            user_id=input.user_id,
-            session_id="*",
-        )
-        pair = await labels.key_pair(wide, input.memory_key, scope=delete_scope, own_actor=own)
-        # '-' opens the wide form's user axis; another user's row is not ours.
-        ours = [r for r in pair.unserved() if same_user(r, identity)]
-        existing, served_kept = pair.served, pair.serves_kept
-        if existing is not None and not same_user(existing, identity):
-            existing = None
-        unserved, asked = _distinct_heads([*unserved, *ours]), wide
     # The caller's own kept row of the key, filed under its person's user (`_own_kept_row`).
-    own_kept = caller_own_kept(current_auth(), own) if reach_own_kept else None
+    own_kept = caller_own_kept(current_auth(), writer_actor() or "") if reach_own_kept else None
     kept_row = None
     if own_kept is not None:
         kept_row = await _own_kept_row(identity, input.memory_key, own_kept, strong=True)
-    user_serves_none = existing is None and kept_row is not None
-    if user_serves_none:
-        existing, kept_row, served_kept = kept_row, None, True
-    held_by = None if existing is None else _identity_of(existing)
-    if served_kept:
+    elsewhere, withdrawn, unserved_went = "", 0, False
+    checked: Any = None  # a kept row whose refusals were raised first, with `kept_others`
+    kept_others: list[Any] = []
+    # No version of the user's key: the versions it is not served go, and so do the writes
+    # held to the key (a versioned delete names that row alone).
+    if found.existing is None and not versioned:
+        if kept_row is not None:
+            # Before anything goes: a refusal of the kept row removes nothing.
+            checked, kept_others = kept_row, await _removable(kept_row, _ALONE, kept=True)
+            if found.unserved:
+                # Unjudged: the first removal below judges the key's summaries once.
+                unserved_went = await _delete_unserved(found.unserved, found.asked, judge=False)
+        else:
+            if found.unserved:
+                await _delete_unserved(found.unserved, found.asked)
+            # Read first: a read that fails leaves the held writes for the retry to count.
+            elsewhere = await _held_by_another_user(identity, input.memory_key, strong=True)
+        if pg.enabled():
+            async with _judging_unserved(checked, unserved_went):
+                # No head: the writes held to the key go.
+                withdrawn = await pg_held.forget(key, actor=_member_actor())
+                # An admission may have committed a held write meanwhile: read the key again.
+                found = await _delete_lookup(identity, input.memory_key, delete_scope, widen=widen)
+    existing, pair, served_kept = found.existing, found.pair, found.served_kept
+    if existing is None and kept_row is not None:
         # A kept version goes alone: no other version of its key is read to go with it.
-        pair = _ALONE
-    elif held_by is not None and held_by != identity:
-        # A read under the wildcard agent holds one head a name, maybe another identity's:
-        # the versions the delete removes with the served one are its identity's.
-        pair = await labels.key_pair(held_by, input.memory_key, scope=delete_scope, own_actor=own)
-    versioned = expected_version is not None
+        existing, kept_row, served_kept, pair = kept_row, None, True, _ALONE
     if existing is None:
-        return await _delete_without_head(input, identity, key, unserved, asked, versioned)
+        return _nothing_deleted(input.user_id, elsewhere, key.session_id, withdrawn)
     if expected_version is not None:
         assert_head_at(existing, expected_version)
     # A versioned delete names that row alone, and supersedes no held write.
     held = None if versioned else key
-    # Every refusal, of either row, before the first tombstone. The caller's own kept row
-    # holds its person's kept entry (`_own_kept_row`): a kept version, which goes alone.
-    removals = [(existing, pair, served_kept, await _removable(existing, pair, kept=served_kept))]
+    # Every refusal, of either row, before the first tombstone (the kept row's was raised
+    # first when the user held no row). The caller's own kept row holds its person's kept
+    # entry (`_own_kept_row`): a kept version, which goes alone.
+    rows = [(existing, pair, served_kept)]
     if kept_row is not None:
-        removals.append((kept_row, _ALONE, True, await _removable(kept_row, _ALONE, kept=True)))
-    unserved_gone = False
-    if user_serves_none and unserved:
-        # Before the kept row's tombstone, so its removal judges the key by what stays.
-        unserved_gone = await _delete_unserved(unserved, asked, judge=False)
-    done = [
-        await _tombstone_key(
-            row,
-            others,
-            row_pair,
-            only_its_chunks=versioned,
-            kept=kept,
-            unserved_gone=unserved_gone,
-            held=held,
-            deletes_key=deletes_key,
+        rows.append((kept_row, _ALONE, True))
+    removals: list[tuple[Any, Pair[Any], bool, list[Any]]] = []
+    async with _judging_unserved(checked, unserved_went):
+        for row, row_pair, kept in rows:
+            others = kept_others if row is checked else await _removable(row, row_pair, kept=kept)
+            removals.append((row, row_pair, kept, others))
+    done: list[tuple[int, int, int]] = []
+    for row, row_pair, kept, others in removals:
+        # The first removal judges the summaries the unserved versions left: the kept row's,
+        # or a head an admission committed meanwhile, which goes first.
+        done.append(
+            await _tombstone_key(
+                row,
+                others,
+                row_pair,
+                only_its_chunks=versioned,
+                kept=kept,
+                unserved_gone=unserved_went and not done,
+                held=held,
+                deletes_key=deletes_key,
+            )
         )
-        for row, row_pair, kept, others in removals
-    ]
-    if user_serves_none and held is not None:
-        # The user holds no row of the key: the writes held to it go as a delete of a
-        # missing key withdraws them, once the kept row's removal has judged the key.
-        await _forget_held_without_head(held)
     return MemoryDeleteOutput(
         tombstoned=True,
         version=done[0][0],
@@ -1636,27 +1676,6 @@ async def _tombstone_key(
             await _judge_unserved_summaries(existing)
         raise
     return version, tombstoned, downgraded
-
-
-async def _delete_without_head(
-    input: MemoryDeleteInput,
-    identity: Any,
-    key: HeldKey,
-    unserved: Sequence[Any],
-    asked: Any,
-    versioned: bool,
-) -> MemoryDeleteOutput:
-    """memory.delete when the call is served no live version of the key: the versions it is
-    not served go (`unserved`, looked up under `asked`), and so do the writes held to the
-    key, unless a `versioned` delete names that row alone."""
-    elsewhere, withdrawn = "", 0
-    if not versioned:
-        if unserved:
-            await _delete_unserved(unserved, asked)
-        # Read first: a read that fails leaves the held writes for the retry to count.
-        elsewhere = await _held_by_another_user(identity, input.memory_key, strong=True)
-        withdrawn = await _forget_held_without_head(key)
-    return _nothing_deleted(input.user_id, elsewhere, key.session_id, withdrawn)
 
 
 async def _key_still_live(existing: Any) -> bool:
@@ -1784,6 +1803,19 @@ async def delete_unread_row(row: Any) -> bool:
                 leave_served=True,
             )
     return True
+
+
+@asynccontextmanager
+async def _judging_unserved(row: Any, went: bool) -> AsyncIterator[None]:
+    """With `went`, the versions of `row`'s key the caller is not served went unjudged
+    (`_delete_unserved`) and leave the summaries to a removal: a delete that fails before
+    one can judge them judges them here, as a retry finds no unserved version."""
+    try:
+        yield
+    except Exception:
+        if went:
+            await _judge_unserved_summaries(row)
+        raise
 
 
 def _ids(rows: Sequence[Any]) -> list[str]:
@@ -2024,6 +2056,9 @@ async def _delete_version_locked(
         try:
             if owed is None:
                 await memory_repo.record_delete_check(check, done=False)
+            # The write after the named version stays. The tombstone carries the base of the
+            # writes held to the key: a held memory.set stays held, and a held update_by_id
+            # of this memory, left nothing to revise, is superseded at its admission.
             # `exact`: a withdrawal takes no forget fence, so the head compare under the
             # key fence is asked for by name, not left to follow from the refusal.
             await _write_tombstone_row(
@@ -2589,9 +2624,9 @@ async def _write_tombstone_row(
     """The loom.memory tombstone of `existing` at `version`, `trace` as its source_trace;
     `moved_to` names the row memory.move wrote in its place (`duplicate_of`). `owed`, given
     under Postgres only: the memory.delete_version check whose job the tombstone's commit
-    inserts (`pg_delete_checks.job`). The writes held that `forget_held` names
-    (memory.delete's) are superseded in its commit. A kept row's open publication requests
-    close as gone once its tombstone is in (`publish_requests.close_on_removal`)."""
+    inserts (`pg_delete_checks.job`). The writes held that `forget_held` names are
+    superseded in its commit. A kept row's open publication requests close as gone once its
+    tombstone is in (`publish_requests.close_on_removal`)."""
     import server.memory.store as memory_repo
     from server.memory.app import publish_requests
     from server.observability.otel import traced
@@ -2788,7 +2823,11 @@ async def handle_memory_clear(input: MemoryClearInput) -> MemoryClearOutput:
     `scope_type: namespace`), and `confirm_subject` must match one (guard against
     UI-dropdown accidents).
 
-    Same tombstone semantics as `memory.delete`.
+    Same tombstone semantics as `memory.delete`. Under Postgres the writes held in the
+    scope are superseded first, in a transaction of their own, but those held to a memory
+    the clear leaves, locked or kept from the call by the protection rule
+    (`pg_held.clear`): a clear whose tombstones then fail answers the error and leaves them
+    superseded, so the caller resends it.
     """
     import server.memory.store as memory_repo
 
@@ -2828,6 +2867,19 @@ async def handle_memory_clear(input: MemoryClearInput) -> MemoryClearOutput:
     async def announce_page(rows: list[dict[str, Any]]) -> None:
         await webhooks.announce([("memory.tombstoned", row) for row in rows])
 
+    held_before = locks_at = None
+    if pg.enabled():
+        # The writes held in the cleared scope before it starts, a key with no head
+        # included, before its tombstones: one an admission commits before they reach its
+        # key is a head they tombstone. Those held to a memory the clear leaves, locked or
+        # kept from this call by the rule, stay, as the memory does. Their bound is
+        # Postgres's time, which stamps `held_at`, so the record names it apart from the
+        # replica's time its rows' versions are stamped by (`before`), here the time it
+        # weighed their locks at, so that a replay weighs each lock at the same second.
+        rule = await protection_gate.of(input.org, input.namespace)
+        held_before, locks_at = await pg_held.clear(
+            input.org, input.namespace, user_id, agent, rule=rule
+        )
     # The tombstoned rows are read back only for a namespace with a webhook that takes them.
     subscribed = await webhooks.subscribers(input.org, input.namespace, "memory.tombstoned")
     # The record names the filter, not the rows: the clear tombstones what it finds. An
@@ -2839,8 +2891,10 @@ async def handle_memory_clear(input: MemoryClearInput) -> MemoryClearOutput:
         "agent": scope_agent,
         "user_id": scope_user,
         "session_id": "*",
-        "before": naive_utc_now().isoformat(),
+        "before": (locks_at or naive_utc_now()).isoformat(),
     }
+    if held_before is not None:
+        filter_["held_before"] = held_before.isoformat()
     async with governance_journal.removal(
         "memory.clear",
         org=input.org,
