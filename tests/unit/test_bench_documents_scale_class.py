@@ -248,8 +248,8 @@ def test_a_run_that_does_not_admit_marks_every_row_not_evidence(
 
 
 def test_every_leg_has_a_runner() -> None:
-    assert tuple(dsc.RUNNERS) == dsc.LEGS
-    assert dsc.MIXED <= set(dsc.LEGS)
+    assert tuple(dsc.RUNNERS) == dsc.ALL_LEGS == (*dsc.LEGS, *dsc.EXTRA_LEGS)
+    assert dsc.MIXED <= set(dsc.ALL_LEGS)
 
 
 # --- the codes grid -----------------------------------------------------------------------

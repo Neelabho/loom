@@ -88,7 +88,12 @@ that would cross its bar before 10^10 documents shows at sizes a host can load
 `documents_scale_class.py` measures, per vector class, the value each vector search
 method's setting takes at a capacity class (`10m` or `100m`) on a listed corpus, and
 stores the measured values as those settings with `--apply-settings`
-([class run](./results.md#class-run)).
+([class run](./results.md#class-run)). Three more of its legs run only when named, each
+beside the load mix with one verdict: `failover` stops a server, a source worker, a
+replica and a zone of each replica shape, `labelled` adds derived-shadow rows and revokes
+a grant behind them, and `governance` runs the erasures, exports, evidence pack and audit
+chain at the class's size
+([failover, labelled and governance legs](./running.md#class-run-failover-labelled-and-governance-legs)).
 
 [`bench/memoryarena/`](../../bench/memoryarena/README.md) (an agent gym that scores later
 sessions of dependent tasks) and [`bench/memorydata/`](../../bench/memorydata/README.md)
