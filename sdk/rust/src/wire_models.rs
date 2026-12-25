@@ -80681,6 +80681,19 @@ pub struct KnowledgeSourceContainer {
     pub failing_item_ids: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum KnowledgeSourceRevalidationLastPass {
+    #[serde(rename = "")]
+    Empty,
+    #[serde(rename = "complete")]
+    Complete,
+    #[serde(rename = "partial")]
+    Partial,
+    #[serde(rename = "error")]
+    Error,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct KnowledgeSourceRevalidation {
@@ -80689,7 +80702,7 @@ pub struct KnowledgeSourceRevalidation {
     #[serde(default = "default_knowledge_source_revalidation_previous_rotation_ended_at")]
     pub previous_rotation_ended_at: String,
     #[serde(default = "default_knowledge_source_revalidation_last_pass")]
-    pub last_pass: String,
+    pub last_pass: KnowledgeSourceRevalidationLastPass,
     #[serde(default = "default_knowledge_source_revalidation_last_checked")]
     pub last_checked: Integer,
     #[serde(default = "default_knowledge_source_revalidation_last_retired")]

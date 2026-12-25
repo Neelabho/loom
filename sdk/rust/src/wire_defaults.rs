@@ -13651,7 +13651,7 @@ fn default_knowledge_source_revalidation_rotation_started_at() -> String {
 fn default_knowledge_source_revalidation_previous_rotation_ended_at() -> String {
     serde_json::from_str("\"\"").expect("schema default")
 }
-fn default_knowledge_source_revalidation_last_pass() -> String {
+fn default_knowledge_source_revalidation_last_pass() -> KnowledgeSourceRevalidationLastPass {
     serde_json::from_str("\"\"").expect("schema default")
 }
 fn default_knowledge_source_revalidation_last_checked() -> Integer {
