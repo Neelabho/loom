@@ -80683,6 +80683,23 @@ pub struct KnowledgeSourceContainer {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
+pub struct KnowledgeSourceRevalidation {
+    #[serde(default = "default_knowledge_source_revalidation_rotation_started_at")]
+    pub rotation_started_at: String,
+    #[serde(default = "default_knowledge_source_revalidation_previous_rotation_ended_at")]
+    pub previous_rotation_ended_at: String,
+    #[serde(default = "default_knowledge_source_revalidation_last_pass")]
+    pub last_pass: String,
+    #[serde(default = "default_knowledge_source_revalidation_last_checked")]
+    pub last_checked: Integer,
+    #[serde(default = "default_knowledge_source_revalidation_last_retired")]
+    pub last_retired: Integer,
+    #[serde(default = "default_knowledge_source_revalidation_last_moved")]
+    pub last_moved: Integer,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct KnowledgeSourceSync {
     #[serde(default = "default_knowledge_source_sync_requested_at")]
     pub requested_at: String,
@@ -80902,6 +80919,8 @@ pub struct KnowledgeSourceSync {
     pub containers_total: Integer,
     #[serde(default = "default_knowledge_source_sync_lagging_container")]
     pub lagging_container: String,
+    #[serde(default = "default_knowledge_source_sync_revalidated")]
+    pub revalidated: Option<KnowledgeSourceRevalidation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

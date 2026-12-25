@@ -1386,6 +1386,7 @@ NOT_CONTENT: dict[str, str] = {
     "server.knowledge.api.models_sources:KnowledgeSourceRepositoryState.repository": "own_name",
     "server.knowledge.api.models_sources:KnowledgeSourceRepositoryState.stamp": "cursor",
     "server.knowledge.api.models_sources:KnowledgeSourceRepositoryState.stuck_since": "time",
+    "server.knowledge.api.models_sources:KnowledgeSourceRevalidation.last_pass": "enum",
     "server.knowledge.api.models_sources:KnowledgeSourceRevocation.due_by": "time",
     "server.knowledge.api.models_sources:KnowledgeSourceSetRetentionOutput.restored": "server_text",
     "server.knowledge.api.models_sources:KnowledgeSourceSetRetentionOutput.retention_scope": "enum",
