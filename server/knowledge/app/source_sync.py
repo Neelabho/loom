@@ -4722,16 +4722,7 @@ async def retire_page(
     guard: Callable[[], contextlib.AbstractAsyncContextManager[None]] | None = None,
     out_of_time: Callable[[], bool] | None = None,
 ) -> set[str]:
-    """Retire `uris`, one page (`document_removals.MAX_ADDRESSES` at most) of the
-    source's documents, with their removal records (`cause`, how it was decided): the
-    records in one insert before the deletes, then each document (`retire`), then the
-    records in one insert, `removed` for each retired and `cancelled` for one no longer
-    the source's or kept by a hold, or left by a stop or by `out_of_time`, asked before
-    each document, ending the page early. `guard` wraps each document's retirement
-    alone, never the record inserts: a lease it takes is held one document at a time.
-    The one way a retirement is made, but for an archive import's undo, whose job holds
-    who decided it and its figures: `retire` alone writes no record. Answers the
-    addresses retired."""
+    """`_retire_page`, answering only the addresses retired."""
     retired, _ = await _retire_page(
         src,
         uris,
@@ -4754,8 +4745,17 @@ async def _retire_page(
     guard: Callable[[], contextlib.AbstractAsyncContextManager[None]] | None = None,
     out_of_time: Callable[[], bool] | None = None,
 ) -> tuple[set[str], int]:
-    """`retire_page`, answering also how many of `uris`, from the first, it went through:
-    all of them unless `out_of_time` ended the page early."""
+    """Retire `uris`, one page (`document_removals.MAX_ADDRESSES` at most) of the
+    source's documents, with their removal records (`cause`, how it was decided): the
+    records in one insert before the deletes, then each document (`retire`), then the
+    records in one insert, `removed` for each retired and `cancelled` for one no longer
+    the source's or kept by a hold, or left by a stop or by `out_of_time`, asked before
+    each document, ending the page early. `guard` wraps each document's retirement
+    alone, never the record inserts: a lease it takes is held one document at a time.
+    The one way a retirement is made, but for an archive import's undo, whose job holds
+    who decided it and its figures: `retire` alone writes no record. Answers the
+    addresses retired and how many of `uris`, from the first, it went through: all of
+    them unless `out_of_time` ended the page early."""
     rows = await document_removals.record_retiring(
         src.org,
         home(src)[0],
@@ -4838,7 +4838,7 @@ async def retire(
     """Retire one of the source's documents, with the audit row the transport would
     have written for `knowledge.delete`, naming how it was decided (none in a mirror:
     the audit log outlives an erasure); False when it is no longer the source's. It
-    writes no removal record: `retire_page` does. `decided` is None for a removal a
+    writes no removal record: `_retire_page` does. `decided` is None for a removal a
     person decided on a record of its own, an archive import's undo (`archive_leg`). With
     `expected_revision` a live document at another revision is kept: False."""
     namespace, _ = home(src)

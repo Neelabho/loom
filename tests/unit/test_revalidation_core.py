@@ -113,8 +113,8 @@ class _Writes:
 class _Revalidator:
     """A test kind's revalidator: re-reads each copy (`outcomes` by item id: `changed`,
     `gone`, a `Moved`, else unchanged), ends `stop_as` after `stop_after` copies, rate
-    limited when a draw is refused or the budget store does not answer, and keeps every
-    list it was handed."""
+    limited when a draw is refused or the budget store does not answer, calls `after_read`
+    after each copy it reads, and keeps every list it was handed."""
 
     write: _Writes
     kind: str = KIND
@@ -124,6 +124,7 @@ class _Revalidator:
     stop_after: int | None = None
     stop_as: Literal["deadline", "rate_limited"] = "rate_limited"
     draws: bool = False
+    after_read: Callable[[], None] = lambda: None
     raises: Exception | None = None
     handed: list[list[RevalidationCopy]] = field(default_factory=list)
 
@@ -162,6 +163,7 @@ class _Revalidator:
                 await self._write(src, run.turn, copy, out)
             else:
                 out.checked += 1
+            self.after_read()
         return out
 
     async def _write(

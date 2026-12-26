@@ -911,10 +911,15 @@ source runs none.
   one it did not retire, 50 at the least. Each complete pass doubles it until it reaches
   the setting's count again. A pass stopped the same way every turn would otherwise never
   complete, and so never retire a copy. A pass that stopped behind a copy it reported
-  first, with none of its copies done, sets `take` to exactly the copies it got through,
-  below 50 too: the next pass starts on that copy and hands no more than this one got
-  through, so it completes and applies the report even when the budget lets a pass read
-  fewer than 50 copies.
+  first, with none of its copies done, sets `take` below 50 too, since the next pass
+  starts on that copy and must leave room to apply the report. After the upstream's rate
+  or budget it sets exactly the copies it got through: a retirement draws no budget, so a
+  pass that reads no more than this one did completes and applies the report even when
+  the budget lets a pass read fewer than 50 copies. After the turn's bounds it sets half
+  of them, and a pass whose retirements those bounds stop with none of its copies done
+  sets half of every copy it read: a retirement spends the turn's time too, so a pass that
+  reads all the time allows has none left to apply the report, and each such pass halves
+  `take` until one leaves time for it.
 - **Failures.** A failure that is not one copy's, such as a store failure, is logged with
   the source's id and the error's type, counted as `error` with what the pass did before
   it, retirements on earlier pages included, and leaves the rotation as stored; the
@@ -8240,18 +8245,21 @@ Each implementing pull request lists its own; these pin the model:
   stays; no pass runs after a failed turn, for a mirror, for a kind with no revalidator or
   with the setting at 0; a page of retired addresses ends nothing; a whole turn runs the
   pass on its budget; `take` shrinks after a stop of either kind, to exactly what the pass
-  reached when it stopped behind its first copy, and doubles back after a complete pass.
+  reached when the rate or the budget stopped it behind its first copy and to half of it
+  when the turn's bounds did, and doubles back after a complete pass.
 - Unit: `tests/unit/test_revalidation_pass.py`: a complete pass retires a gone copy and
   a moved copy's old address, and a move to the copy's own address retires nothing; a
   partial pass, stopped on the rate or the budget, applies nothing and keeps its cursor
   before the first copy it reported, and the next pass applies both; a budget that stops
-  each pass on a reported copy still has it retired within three passes; `take` shrinks
-  after a deadline and grows back; the turn's bounds stop the retirements before the next
-  report; a copy no longer the source's is left and not counted; a held copy is deferred
-  once, kept, and counted as held rather than retired; a source removed during the
-  re-reads retires nothing; a retirement that fails on a later page records and counts
-  what the earlier pages retired and deferred; the status block shows the rotation and
-  the counts. `tests/unit/test_revalidation_child_records.py`:
+  each pass on a reported copy still has it retired within three passes, and so does a
+  turn's time that does; a pass whose retirements that time stops with none of its copies
+  done halves `take`; `take` shrinks after a deadline and grows back; the turn's bounds
+  stop the retirements before the next report; a copy no longer the source's is left and
+  not counted; a held copy is deferred once, kept, and counted as held rather than
+  retired; a source removed during the re-reads retires nothing; a retirement that fails
+  on a later page records and counts what the earlier pages retired and deferred; the
+  status block shows the rotation and the counts.
+  `tests/unit/test_revalidation_child_records.py`:
   an open item's changed child record is written through its kind's write path, a closed
   item is never handed, and an unchanged one is counted and not written.
   `tests/unit/test_hold_deferral.py`: held addresses are deferred a page at a time, one

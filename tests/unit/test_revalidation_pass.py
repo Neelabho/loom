@@ -3,8 +3,9 @@ setting's count of copies checked longer ago than the age, oldest first, within 
 upstream budget; a copy the upstream answered gone retired and the address a moved copy
 left retired, by a pass that went through every copy alone; the cursor of a partial pass
 kept before the first copy it reported; fewer copies after a stopped pass, so that a pass
-the budget stops on a reported copy every turn still completes; a legal hold, or holds that
-cannot be read, deferring the retirement; and the status a source shows of it.
+the budget or the turn's time stops on a reported copy every turn still completes; a legal
+hold, or holds that cannot be read, deferring the retirement; and the status a source shows
+of it.
 
 Run over the fake page reader and test-kind revalidator of
 `tests/unit/test_revalidation_core.py`, with `source_sync.retire_confirmed` recording the
@@ -206,6 +207,67 @@ async def test_a_budget_that_stops_each_pass_on_a_reported_copy_still_retires_it
         _uri(12),
         TAKE_MIN,
     )
+
+
+class _Turns:
+    """Turns whose time lets the revalidator read `fits` copies: the bound falls right
+    after the last of them, so a pass that reads them all has none left to retire one."""
+
+    def __init__(self, fits: int) -> None:
+        self.fits, self.reads, self.run = fits, 0, _pass()
+
+    def next(self) -> source_sync.Pass:
+        self.reads, self.run = 0, _pass()
+        return self.run
+
+    def read(self) -> None:
+        self.reads += 1
+        if self.reads == self.fits:
+            self.run.budget.stop_after = self.run.budget.started  # the turn's time is spent
+
+
+async def test_a_deadline_that_stops_each_pass_on_a_reported_copy_still_retires_it(
+    world: _World,
+) -> None:
+    """Each turn has time to read 10 copies, fewer than the least take, and copy 3 is gone.
+    Fails when the pass after one stopped on the reported copy hands all that one read:
+    reading them spends the turn's time, the retirement does not fit after them, the take
+    goes back to the least, and the passes take turns stopping on the copy for good."""
+    _copies(world, 40)
+    turns = _Turns(fits=10)
+    rv = _registered(world, outcomes={"item-3": "gone"}, after_read=turns.read)
+    _, state = await _phase(run=turns.next())
+    assert (_entry(state)["after"], _entry(state)["take"]) == (_uri(2), TAKE_MIN)
+    # The pass that starts on the reported copy stops on it as well, done with none.
+    _, state = await _phase(state, run=turns.next())
+    assert _handed(rv) == [_uri(i) for i in range(3, 40)] and world.retired == []
+    assert (_entry(state)["after"], _entry(state)["take"]) == (_uri(2), 5)
+    # Half of what that pass read leaves the time to retire the copy.
+    _, state = await _phase(state, run=turns.next())
+    assert _handed(rv) == [_uri(i) for i in range(3, 8)] and world.retired == [_uri(3)]
+    entry = _entry(state)
+    assert (entry["last"]["pass"], entry["after"], entry["take"]) == (
+        "complete",
+        _uri(7),
+        TAKE_MIN,
+    )
+
+
+async def test_retirements_the_deadline_stops_before_the_first_halve_the_take(
+    world: _World,
+) -> None:
+    """Reading the 10 copies of the rotation's take spends the turn's time, so the gone
+    copy first among them is not retired. Fails when the next take is the least rather
+    than half of what the pass read: that pass would stop on the copy again."""
+    _copies(world, 40)
+    turns = _Turns(fits=10)
+    rv = _registered(world, outcomes={"item-0": "gone"}, after_read=turns.read)
+    _, state = await _phase(_with_previous(take=10), run=turns.next())
+    entry = _entry(state)
+    assert _handed(rv) == [_uri(i) for i in range(10)] and world.retired == []
+    assert (entry["last"]["pass"], entry["after"], entry["take"]) == ("partial", "", 5)
+    _, state = await _phase(state, run=turns.next())
+    assert _handed(rv) == [_uri(i) for i in range(5)] and world.retired == [_uri(0)]
 
 
 async def test_a_pass_the_deadline_stops_hands_what_it_reached_and_grows_back(

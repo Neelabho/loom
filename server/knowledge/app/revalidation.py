@@ -224,7 +224,10 @@ async def run_phase(
         # only a complete pass applies; `take` follows all it got through.
         done, reached = _checked_prefix(picked, result), _processed(picked, result)
     else:
-        done = reached = applied.done  # all of them, unless the turn's bounds stopped `_apply`
+        # All of them, unless the turn's bounds stopped `_apply`: `take` then follows the
+        # copies before the first it did not retire, or, when that is none, all it read.
+        done = applied.done
+        reached = done or len(picked)
     stopped = result.stopped or ("deadline" if done < len(picked) else "")
     if stopped:  # the first copy not done with is handed first next time
         r = advance(r, picked[done - 1].source_uri if done else r.after, ended=False, now=now)
