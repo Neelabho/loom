@@ -1381,6 +1381,10 @@ Raised in `server/knowledge/app/archive_import.py`.
 
 Raised in `server/knowledge/app/archive_import.py`.
 
+#### `MOVE_REFUSED`
+
+Raised in `server/router/move_routes.py`. Category `input`, retryable: no.
+
 #### `NAMESPACE_CLAIMED`
 
 Raised in `server/auth/self_signup.py`.
@@ -1480,6 +1484,10 @@ HTTP 503, raised as `server.auth.keyring.NoSigningKey`. Kid `default` is retired
 #### `NO_SUCH_CELL`
 
 Raised in `server/router/app.py`. Category `input`, retryable: no.
+
+#### `NO_SUCH_MOVE`
+
+Raised in `server/router/move_routes.py`. Category `input`, retryable: no.
 
 #### `ONE_REPO_REQUIRED`
 
