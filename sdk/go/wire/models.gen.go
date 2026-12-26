@@ -15623,6 +15623,7 @@ type KnowledgeSourceRevalidation struct {
 	LastChecked             *int64  `json:"last_checked,omitempty"`
 	LastRetired             *int64  `json:"last_retired,omitempty"`
 	LastMoved               *int64  `json:"last_moved,omitempty"`
+	LastHeld                *int64  `json:"last_held,omitempty"`
 }
 
 // KnowledgeSourceRevocation is a model used by Loom operations.

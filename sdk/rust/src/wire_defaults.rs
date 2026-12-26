@@ -13663,6 +13663,9 @@ fn default_knowledge_source_revalidation_last_retired() -> Integer {
 fn default_knowledge_source_revalidation_last_moved() -> Integer {
     serde_json::from_str("0").expect("schema default")
 }
+fn default_knowledge_source_revalidation_last_held() -> Integer {
+    serde_json::from_str("0").expect("schema default")
+}
 fn default_knowledge_source_sync_revalidated() -> Option<KnowledgeSourceRevalidation> {
     serde_json::from_str("null").expect("schema default")
 }

@@ -80711,6 +80711,8 @@ pub struct KnowledgeSourceRevalidation {
     pub last_retired: Integer,
     #[serde(default = "default_knowledge_source_revalidation_last_moved")]
     pub last_moved: Integer,
+    #[serde(default = "default_knowledge_source_revalidation_last_held")]
+    pub last_held: Integer,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
