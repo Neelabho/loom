@@ -244,11 +244,13 @@ GITHUB_BOARDS_MIGRATION = 438
 # `issue_event_fields` option. Before every live process runs it, a turn reads no history
 # and the option is refused: an older build would write the event turns as messages.
 ISSUE_EVENTS_MIGRATION = 479
-# The migration whose build first reads a Drive source's `terms_attestation` and finishes
-# a revocation purge entry of cause `source_removed` without reading the removed source's
-# mode again. Either is written only once every live process runs it: an older build
-# rewrites the options without the attestation, and its purge leg would read a removed
-# source's mode on every pass and never finish the entry.
+# The migration whose build first reads a Drive source's `terms_attestation`, reads a
+# source under a window as rolling to its revocation purge whatever its card computes, and
+# finishes an entry of cause `source_removed`. The attestation, a removal's purge entry and
+# a refused token's clock are written only once every live process runs it: an older
+# build's card keeps the 30-day limit over an attested source, its purge leg ends a shared
+# source's entry `not_rolling` and skips a removal's, and it shows a running clock as a
+# chat source's deletion date.
 TERMS_ATTESTATION_MIGRATION = 454
 # A follow item's patterns: a channel name's characters, `*` and `?`, and no class.
 MAX_FOLLOW_GLOBS = 20  # not a setting: the add and update ops' wire contract
