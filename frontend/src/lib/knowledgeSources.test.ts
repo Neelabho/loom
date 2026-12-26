@@ -759,13 +759,14 @@ describe("revalidatedLine", () => {
     ).toBe("Rechecked 1 copy: 2 retired, 1 moved (last rotation ended 3d ago)");
   });
 
-  // Fails when a copy whose retirement a legal hold deferred, still live, reads as retired.
-  it("counts the copies a legal hold keeps apart from the retired ones", () => {
+  // Fails when a copy whose retirement waits on the legal holds, still live, reads as retired,
+  // or as kept by a hold when the holds could only not be read.
+  it("counts the copies waiting on the legal holds apart from the retired ones", () => {
     expect(revalidatedLine({ ...pass, last_retired: 1, last_held: 1 })).toBe(
-      "Rechecked 40 copies: 1 retired, 1 moved, 1 kept under a legal hold (rotation started 3d ago)",
+      "Rechecked 40 copies: 1 retired, 1 moved, 1 deferred until legal holds allow retirement (rotation started 3d ago)",
     );
     const held = { ...pass, last_pass: "partial", last_retired: 0, last_moved: 0, last_held: 1 };
-    expect(revalidatedLine(held)).toMatch(/0 moved, 1 kept under a legal hold \(.*\); last pass partial$/);
+    expect(revalidatedLine(held)).toMatch(/0 moved, 1 deferred until legal holds allow retirement \(.*\); last pass partial$/);
   });
 
   // Fails when a partial pass, which applies no removal or move it was not through with,

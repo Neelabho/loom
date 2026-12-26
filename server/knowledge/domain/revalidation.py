@@ -217,8 +217,8 @@ def shown(stored: Any) -> dict[str, Any] | None:
     rotation in progress started and when the previous one ended, how the last pass ended,
     the copies the upstream answered for (checked, gone or moved, never skipped), the gone
     ones it retired, the moved ones whose old address it retired and those of either kind
-    whose retirement a legal hold deferred. None without an entry, before the first pass;
-    a malformed value reads as none."""
+    whose retirement it deferred until the legal holds allow it. None without an entry,
+    before the first pass; a malformed value reads as none."""
     if not isinstance(stored, Mapping):
         return None
     r = rotation_of(stored)

@@ -1840,10 +1840,8 @@ class KnowledgeSourceRevalidation(BaseModel):
     )
     last_pass: LastPass = Field(
         default="",
-        description="How the last pass ended: complete, partial (stopped early by the "
-        "sync pass's bounds or the upstream's rate: a pass stopped while it read copies "
-        "again retires none of them, and one stopped while retiring leaves the rest to the "
-        "next pass) or error; empty before the first.",
+        description="How the last pass ended: complete, partial (stopped early; a pass "
+        "stopped while reading copies again retires none) or error; empty before the first.",
     )
     last_checked: int = Field(
         default=0,
@@ -1864,8 +1862,8 @@ class KnowledgeSourceRevalidation(BaseModel):
     last_held: int = Field(
         default=0,
         ge=0,
-        description="The copies, missing or moved, whose retirement it deferred under a "
-        "legal hold, which leaves them live.",
+        description="The copies, missing or moved, whose retirement it deferred until the "
+        "legal holds allow it; they stay live.",
     )
 
 

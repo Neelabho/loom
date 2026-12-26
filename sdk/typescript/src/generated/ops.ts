@@ -15464,7 +15464,7 @@ export interface KnowledgeSourceRevalidation {
   rotation_started_at?: string;
   /** When the last walk over every copy ended, ISO UTC; empty before the first one ends. */
   previous_rotation_ended_at?: string;
-  /** How the last pass ended: complete, partial (stopped early by the sync pass's bounds or the upstream's rate: a pass stopped while it read copies again retires no */
+  /** How the last pass ended: complete, partial (stopped early; a pass stopped while reading copies again retires none) or error; empty before the first. */
   last_pass?: "" | "complete" | "partial" | "error";
   /** The copies the upstream answered for in the last pass: read again, answered missing or moved. A copy the revalidator skipped is not counted. */
   last_checked?: number;
@@ -15472,7 +15472,7 @@ export interface KnowledgeSourceRevalidation {
   last_retired?: number;
   /** The copies the upstream moved whose old address it retired. */
   last_moved?: number;
-  /** The copies, missing or moved, whose retirement it deferred under a legal hold, which leaves them live. */
+  /** The copies, missing or moved, whose retirement it deferred until the legal holds allow it; they stay live. */
   last_held?: number;
 }
 

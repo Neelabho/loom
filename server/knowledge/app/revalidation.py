@@ -341,9 +341,10 @@ def _checked_prefix(picked: Sequence[RevalidationCopy], result: RevalidateResult
 class _Applied:
     """What `_apply` did: how many of the picked copies, from the first, it is done with;
     the gone copies it retired; the moved ones whose old address it retired; and the
-    copies of either kind whose retirement a legal hold deferred, not one whose retirement
-    already waits on a hold. None counts a copy no longer the source's. The counts are
-    filled when a retirement fails too, from what the pages before it did."""
+    copies of either kind whose retirement it deferred until the legal holds allow it, a
+    hold covering each or the holds unread, not one whose retirement already waits on a
+    hold. None counts a copy no longer the source's. The counts are filled when a
+    retirement fails too, from what the pages before it did."""
 
     done: int = 0
     retired: int = 0
@@ -362,10 +363,11 @@ async def _apply(
     """Apply what a revalidator that went through every copy of `picked` reported, in
     their order, filling `into`: retire each copy it named gone, and the address each copy
     it named moved left, the copy already written at its new address
-    (`source_sync.retire_confirmed`, which a legal hold defers). A move writes no address
-    alias. The source is read again before the first retirement, as before any write, so
-    one removed during the re-reads retires nothing (SourceGone). Stops before a copy once
-    the turn's bounds are reached; a copy with neither report needs nothing."""
+    (`source_sync.retire_confirmed`, which a legal hold, or holds it cannot read, defers).
+    A move writes no address alias. The source is read again before the first retirement,
+    as before any write, so one removed during the re-reads retires nothing (SourceGone).
+    Stops before a copy once the turn's bounds are reached; a copy with neither report
+    needs nothing."""
     reports = _reports(picked, result)
     if not reports:
         into.done = len(picked)

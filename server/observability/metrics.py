@@ -4180,7 +4180,7 @@ def record_store_check(*, mode: str, verdict: str) -> None:
 def record_revalidation(kind: str, outcomes: Mapping[str, int]) -> None:
     """Add one revalidation pass's counts by outcome: copies checked, changed, gone,
     moved and skipped, the gone ones it retired, the moved ones whose old address it
-    retired (relocated) and those whose retirement a legal hold deferred (held), and a
+    retired (relocated) and those whose retirement waits on the legal holds (held), and a
     pass that ended partial or with an error. `kind`: the source kind, cut at 32
     characters. No org, source or address. Never raises."""
     try:

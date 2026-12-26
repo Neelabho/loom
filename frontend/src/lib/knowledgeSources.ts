@@ -315,7 +315,7 @@ export interface KnowledgeSourceRevalidation {
   last_retired: number;
   /** Moved copies whose old address it retired. */
   last_moved: number;
-  /** Copies, missing or moved, whose retirement it deferred under a legal hold, which leaves them live. */
+  /** Copies, missing or moved, whose retirement it deferred until the legal holds allow it; they stay live. */
   last_held: number;
 }
 
@@ -3332,11 +3332,12 @@ export function containerLine(c: Pick<KnowledgeSourceContainer, "failing_items" 
 }
 
 /** What a source's last recheck did, and when its walk over every copy started or the last
- *  one ended; "" before its first pass. A copy whose retirement a legal hold deferred is
- *  still live, so it is counted apart, and only when there is one. A pass stopped while it
- *  read copies again retires none of them, and one stopped while retiring leaves the rest
- *  to the next pass, so a partial pass that retired and held nothing says so. A failed
- *  pass names what it retired or held before the failure. */
+ *  one ended; "" before its first pass. A copy whose retirement waits on the legal holds (one
+ *  covers it, or they could not be read) is still live, so it is counted apart, and only
+ *  when there is one. A pass stopped while it read copies again retires none of them, and
+ *  one stopped while retiring leaves the rest to the next pass, so a partial pass that
+ *  retired and deferred nothing says so. A failed pass names what it retired or deferred
+ *  before the failure. */
 export function revalidatedLine(r: KnowledgeSourceRevalidation | null | undefined): string {
   if (!r?.last_pass) return "";
   const when = r.rotation_started_at
@@ -3345,7 +3346,7 @@ export function revalidatedLine(r: KnowledgeSourceRevalidation | null | undefine
       ? ` (last rotation ended ${relativeTime(r.previous_rotation_ended_at)})`
       : "";
   const applied = r.last_retired + r.last_moved + r.last_held > 0;
-  const held = r.last_held ? `, ${fmtInt(r.last_held)} kept under a legal hold` : "";
+  const held = r.last_held ? `, ${fmtInt(r.last_held)} deferred until legal holds allow retirement` : "";
   const counts = `${fmtInt(r.last_retired)} retired, ${fmtInt(r.last_moved)} moved${held}`;
   if (r.last_pass === "error") {
     return `The last recheck failed${applied ? ` after ${counts}` : ""}; the next sync pass tries again${when}`;

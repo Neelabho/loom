@@ -3,8 +3,8 @@ setting's count of copies checked longer ago than the age, oldest first, within 
 upstream budget; a copy the upstream answered gone retired and the address a moved copy
 left retired, by a pass that went through every copy alone; the cursor of a partial pass
 kept before the first copy it reported; fewer copies after a stopped pass, so that a pass
-the budget stops on a reported copy every turn still completes; a legal hold deferring the
-retirement; and the status a source shows of it.
+the budget stops on a reported copy every turn still completes; a legal hold, or holds that
+cannot be read, deferring the retirement; and the status a source shows of it.
 
 Run over the fake page reader and test-kind revalidator of
 `tests/unit/test_revalidation_core.py`, with `source_sync.retire_confirmed` recording the
@@ -311,6 +311,24 @@ async def test_a_held_gone_copy_is_deferred_once_and_kept(
     turn, state = await _phase()
     assert len(records.deferrals) == 1 and (turn.removed, turn.deferred) == (0, 0)
     assert (_entry(state)["last"]["retired"], _entry(state)["last"]["held"]) == (0, 0)
+
+
+async def test_unread_holds_defer_a_gone_copy_until_they_allow_it(
+    world: _World,
+    sync: dict[str, Any],
+    records: Records,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _copies(world, 3)
+    deletes = _deletes(monkeypatch)
+    sync["held"] = None  # the holds cannot be read
+    _registered(world, outcomes={"item-1": "gone"})
+    turn, state = await _phase()
+    assert deletes.deleted == [] and (turn.removed, turn.deferred) == (0, 1)
+    # A record naming no hold: the release leg judges it once the holds read.
+    (call,) = records.deferrals
+    assert call["docs"] == {_uri(1): ()}
+    assert (_entry(state)["last"]["retired"], _entry(state)["last"]["held"]) == (0, 1)
 
 
 async def test_a_source_removed_during_the_rereads_retires_nothing(
