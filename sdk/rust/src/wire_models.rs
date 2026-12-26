@@ -80692,6 +80692,8 @@ pub enum KnowledgeSourceRevalidationLastPass {
     Partial,
     #[serde(rename = "error")]
     Error,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
