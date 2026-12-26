@@ -905,21 +905,21 @@ source runs none.
   retirements the turn's bounds stop keeps its cursor before the first copy it did not
   retire. Each is recorded `partial`.
 - **Fewer copies after a stop.** The pass hands at most the rotation's `take`, the
-  setting's count when it holds none. A pass that stopped, on the turn's bounds or on the
-  upstream's rate or budget, sets `take` to the copies it got through, 50 at the least;
-  a pass whose retirements the turn's bounds stop sets it to the copies before the first
-  one it did not retire, 50 at the least. Each complete pass doubles it until it reaches
-  the setting's count again. A pass stopped the same way every turn would otherwise never
-  complete, and so never retire a copy. A pass that stopped behind a copy it reported
-  first, with none of its copies done, sets `take` below 50 too, since the next pass
-  starts on that copy and must leave room to apply the report. After the upstream's rate
-  or budget it sets exactly the copies it got through: a retirement draws no budget, so a
-  pass that reads no more than this one did completes and applies the report even when
-  the budget lets a pass read fewer than 50 copies. After the turn's bounds it sets half
-  of them, and a pass whose retirements those bounds stop with none of its copies done
-  sets half of every copy it read: a retirement spends the turn's time too, so a pass that
-  reads all the time allows has none left to apply the report, and each such pass halves
-  `take` until one leaves time for it.
+  setting's count when it holds none. A pass that stopped, on the turn's bounds or on
+  the upstream's rate or budget, sets `take` to the copies it got through, 50 at the
+  least; a pass whose retirements the turn's bounds stop sets it to the copies before
+  the first one it did not retire, 50 at the least. Each complete pass doubles it, 50 at
+  the least, until it reaches the setting's count again. A pass stopped the same way
+  every turn would otherwise never complete, and so never retire a copy. A pass that
+  stopped behind a copy it reported first, with none of its copies done, sets `take`
+  below 50 too, since the next pass starts on that copy and must leave room to apply the
+  report. After the upstream's rate or budget it sets exactly the copies it got through:
+  a retirement draws no budget, so a pass that reads no more than this one did completes
+  and applies the report even when the budget lets a pass read fewer than 50 copies.
+  After the turn's bounds it sets half of them, and a pass whose retirements those
+  bounds stop with none of its copies done sets half of every copy it read: a retirement
+  spends the turn's time too, so a pass that reads all the time allows has none left to
+  apply the report, and each such pass halves `take` until one leaves time for it.
 - **Failures.** A failure that is not one copy's, such as a store failure, is logged with
   the source's id and the error's type, counted as `error` with what the pass did before
   it, retirements on earlier pages included, and leaves the rotation as stored; the

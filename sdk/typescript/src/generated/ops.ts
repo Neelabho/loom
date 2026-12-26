@@ -15281,7 +15281,7 @@ export interface KnowledgeSourceSync {
   containers_total?: number;
   /** The channel, project or repository past the source's freshness bound longest, a Linear project by its id; empty when none is. */
   lagging_container?: string;
-  /** For a source whose kind reads its copies again one at a time: where that stands. Null until its first revalidation pass, and for a source whose copies are in a  */
+  /** For a source whose kind reads its copies again one at a time: where that stands. Null until its first revalidation pass, and for a mirrored source. */
   revalidated?: KnowledgeSourceRevalidation | null;
 }
 

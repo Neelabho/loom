@@ -19,9 +19,9 @@ retire, 50 at the least. A pass done with none of its copies stopped behind the 
 it reported, which the next pass starts on, and sets it below 50 too, so the next pass
 fits and applies the report: to what it got through after the upstream's rate or budget,
 which a retirement draws nothing from, and to half of that after the turn's bounds, whose
-time a retirement spends too. Each pass that completes doubles that back toward the
-setting: a pass stopped every turn would otherwise never complete, and only a complete
-pass retires a copy.
+time a retirement spends too. Each pass that completes doubles it, 50 at the least, until
+it reaches the setting's count again: a pass stopped every turn would otherwise never
+complete, and only a complete pass retires a copy.
 """
 
 from __future__ import annotations
@@ -194,24 +194,21 @@ def taken(r: Rotation, limit: int) -> int:
 
 
 def next_take(take: int, limit: int, *, stopped: str, reached: int, done: int) -> int:
-    """The `take` the next pass starts from, after a pass that handed at most `take` of
-    the setting's `limit`, was stopped by the turn's bounds (`deadline`), the upstream's
-    rate or budget (`rate_limited`) or nothing (''), got through `reached` copies and is
-    done with the first `done`. A pass whose retirements the turn's bounds stop passes the
-    copies before the first one it did not retire as both `reached` and `done`, or, when
-    that is none, every copy it read as `reached`. A pass stopped the same way every turn
-    would never complete, so a stop of either kind shrinks it to what the pass reached,
-    `TAKE_MIN` at the least. A pass done with none of the copies it reached stopped behind
-    a copy it reported, which the next pass starts on and must leave room to apply: after
-    the upstream's rate or budget, which a retirement draws nothing from, that pass hands
-    exactly what this one reached; after the turn's bounds, whose time a retirement spends
-    too, half of it, so a pass that read all that fits halves it until one leaves time to
-    retire the copy. A complete pass doubles it. 0 once it reaches `limit`, so a raised
-    setting applies at once."""
+    """The `take` the next pass starts from. The pass handed at most `take` of the
+    setting's `limit`; its revalidator got through `reached` copies, it is done with the
+    first `done`, and `stopped` says what ended it early: the turn's bounds on the
+    revalidator (`deadline`) or on the retirements (`retiring`), the upstream's rate or
+    budget (`rate_limited`), or nothing (''). A stopped pass shrinks it, since one stopped
+    the same way every turn would never complete; a complete one doubles it back. 0 once
+    it reaches `limit`, so a raised setting applies at once."""
     if not stopped:
         n = max(TAKE_MIN, take * 2)
     elif reached and not done:
-        n = max(1, reached // 2) if stopped == "deadline" else reached
+        # Behind the first copy it reported, which the next pass starts on and must leave
+        # room to apply: a retirement draws no budget, but spends the turn's time.
+        n = reached if stopped == "rate_limited" else max(1, reached // 2)
+    elif stopped == "retiring":
+        n = max(TAKE_MIN, done)  # the copies before the first it did not retire
     else:
         n = max(TAKE_MIN, reached)
     return 0 if n >= limit else n

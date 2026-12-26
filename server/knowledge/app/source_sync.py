@@ -3126,19 +3126,21 @@ async def _retire_or_defer(
     pass_id: str,
     held: HeldSet | None,
     *,
-    into: Retired,
+    into: Retired | None = None,
     out_of_time: Callable[[], bool] | None = None,
 ) -> None:
     """Retire the source's documents at `uris` (cause `store_retired`, naming `decided`),
-    filling `into` as each page lands. One a legal hold covers, by any source tag of its
-    head or its address, and every one while the holds cannot be read (`held` None: the
-    release leg judges the record once they read), is deferred instead, a page at a time
-    (`_defer_retired`). One whose retirement already waits on a hold is left as it is
-    (`document_removals.waiting_on_hold`), unless an erasure decided this one, whose
-    deferral a listing that names the address again does not cancel (`_cancel_relisted`).
-    The others are retired a page at a time (`_retire_page`): one no longer the source's
-    is left alone, and one a hold placed since refused is deferred. `out_of_time`, asked
-    before each page and each retirement, ends the retirements early."""
+    filling `into`, when given, as each page lands. One a legal hold covers, by any
+    source tag of its head or its address, and every one while the holds cannot be read
+    (`held` None: the release leg judges the record once they read), is deferred instead,
+    a page at a time (`_defer_retired`). One whose retirement already waits on a hold is
+    left as it is (`document_removals.waiting_on_hold`), unless an erasure decided this
+    one, whose deferral a listing that names the address again does not cancel
+    (`_cancel_relisted`). The others are retired a page at a time (`_retire_page`): one no
+    longer the source's is left alone, and one a hold placed since refused is deferred.
+    `out_of_time`, asked before each page and each retirement, ends the retirements
+    early."""
+    into = Retired() if into is None else into
     namespace = home(src)[0]
     kept: dict[str, tuple[int, ...]] = (
         dict.fromkeys(uris, ()) if held is None else await _held_now(src, namespace, uris, held)
@@ -3222,7 +3224,7 @@ async def retire_kept_out(src: KnowledgeSource, uri: str) -> None:
     gate = source_gate.current()
     held = gate.held if gate is not None else await _held_or_none(src)
     decided = document_removals.decided_for(src, "erasure")
-    await _retire_or_defer(src, [uri], decided, new_pass_id(), held, into=Retired())
+    await _retire_or_defer(src, [uri], decided, new_pass_id(), held)
 
 
 async def _held_now(

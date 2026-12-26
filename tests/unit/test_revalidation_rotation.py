@@ -158,6 +158,11 @@ def test_advance_moves_the_cursor_and_an_ended_rotation_becomes_the_previous_one
         (1000, "deadline", 120, 0, 60),
         (1000, "deadline", 3, 0, 1),
         (1000, "deadline", 1, 0, 1),
+        # The turn's bounds stopped its retirements: the copies before the first it did not
+        # retire, the least at the least, or half of what it read when that is none.
+        (1000, "retiring", 120, 80, 80),
+        (1000, "retiring", 120, 10, TAKE_MIN),
+        (1000, "retiring", 10, 0, 5),
     ],
 )
 def test_the_next_take_shrinks_after_a_stop_and_grows_back_after_a_complete_pass(

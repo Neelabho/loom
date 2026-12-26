@@ -2556,8 +2556,7 @@ class KnowledgeSourceSync(BaseModel):
     revalidated: KnowledgeSourceRevalidation | None = Field(
         default=None,
         description="For a source whose kind reads its copies again one at a time: where "
-        "that stands. Null until its first revalidation pass, and for a source whose copies "
-        "are in a mirror.",
+        "that stands. Null until its first revalidation pass, and for a mirrored source.",
     )
 
     @model_serializer(mode="wrap")
