@@ -4680,7 +4680,9 @@ async def _update(
         # mining turned on included, is refused as one (SOURCE_WORKER_OWNED), and of a
         # native source as a change of its own (`paused_alone`).
         return await _set_paused(src, input, input.paused)
-    _require_mined(src, input.mine_decisions, input.kind_options)
+    if not domain.served(src):
+        # A native source is judged on the kind options the update leaves it with, below.
+        _require_mined(src, input.mine_decisions)
     _require_native(src)
     if input.repo is not None and not domain.served(src):
         raise BadConfigError(_MIRRORED_REPO)
@@ -4707,6 +4709,9 @@ async def _update(
     sent = _update_sent(src, input.kind_options)
     config = await _config_change(src, input.config) if input.config is not None else None
     options = _update_options(src, sent)
+    # On the options the update leaves: a terms attestation sent beside mining can lift
+    # the window.
+    _require_mined(dataclasses.replace(src, kind_options=options), input.mine_decisions)
     if sent:
         await _require_kind_options_settable(src, sent, options)
     repo = await _source_repo(input.org, input.repo) if input.repo is not None else None
@@ -5861,18 +5866,13 @@ def _with_mining(
 def _require_mined(
     src: KnowledgeSource,
     mine_decisions: bool | None,
-    kind_options: KnowledgeSourceKindOptions | None,
     *,
     options: KnowledgeSourceMiningOptions | None = None,
 ) -> None:
     """Refuse turning mining on, or setting mining `options`, for a source whose documents
-    are never mined (`mining.refuse`), a native source judged with the `kind_options` the
-    call sends."""
-    if not mine_decisions and options is None:
-        return
-    if domain.served(src):
-        merged = {**src.kind_options, **sent_options(kind_options)}
-        src = dataclasses.replace(src, kind_options=merged)
+    are never mined (`mining.refuse`), judged on the kind options `src` holds: an update
+    judges a native source on the ones it leaves it with, once they are parsed
+    (`_update`)."""
     mining.refuse(mining.refusal(src), mine_decisions, options is not None)
 
 
@@ -5908,7 +5908,7 @@ async def _set_mining(
     )
     sent = input.mining
     await require_source_admin(input.org, input.namespace)
-    _require_mined(src, input.mine_decisions, None, options=sent)
+    _require_mined(src, input.mine_decisions, options=sent)
     if sent is not None:
         _require_select_fields(src, sent)
     await source_controls.require_controls_fleet(assigned=domain.is_assigned(src))
@@ -6449,10 +6449,11 @@ async def _queue_rolling_purge(src: KnowledgeSource, at: datetime) -> bool:
     is removed, the bound counting from the removal at `at`; True when queued. Called
     under the sources lease before the row is retired, so the mode the purge is decided by
     is read while the source is active, and a crash leaves no removed rolling source
-    without its entry. Nothing for an inactive row, a source that is not rolling, or
-    until every live process finishes such an entry without reading the removed source's
-    mode again (TERMS_ATTESTATION_MIGRATION): the rolling sweep removes the copies of a
-    source removed before that at their expiry age."""
+    without its entry; the leg cancels the entry of a removal that failed before it
+    retired the row, which it finds still active. Nothing for an inactive row, a source
+    that is not rolling, or until every live process finishes such an entry without
+    reading the removed source's mode again (TERMS_ATTESTATION_MIGRATION): the rolling
+    sweep removes the copies of a source removed before that at their expiry age."""
     if not src.active or rolling.rolling_of(src) is None:
         return False
     if not await machines.fleet_at(ch.get_client(), domain.TERMS_ATTESTATION_MIGRATION):

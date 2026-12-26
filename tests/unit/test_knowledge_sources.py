@@ -497,6 +497,7 @@ def _purged_source(fake: _Store) -> KnowledgeSource:
         cause="credential_revoked",
         learned_at=learned,
         due_by=datetime(2026, 4, 1, 10, 0, tzinfo=UTC),
+        removal_cause="credential_revoked",
         state="done",
         removed=14,
         purged=12,
@@ -655,6 +656,7 @@ def test_a_connected_sources_revocation_purge_is_shown_to_its_admins_not_its_rea
         cause="credential_revoked",
         learned_at=learned,
         due_by=learned + timedelta(hours=1),
+        removal_cause="credential_revoked",
     )
     listed = KnowledgeSourceListInput(org=ORG, namespace=NS)
     inspected = KnowledgeSourceInspectInput(org=ORG, namespace=NS, name=src.name)
@@ -690,6 +692,7 @@ def test_list_answers_the_pending_purge_of_a_source_it_no_longer_lists(
             "cause": "credential_revoked",
             "learned_at": learned,
             "due_by": learned + timedelta(hours=1),
+            "removal_cause": "credential_revoked",
         }
         return Revocation(**(fields | more))
 
