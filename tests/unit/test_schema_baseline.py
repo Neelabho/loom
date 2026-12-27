@@ -627,6 +627,7 @@ def test_the_journal_files() -> None:
         "504_decision_mining_compare_keys.sql",
         "505_webhook_source_events.sql",
         "506_content_batch_logs.sql",
+        "507_observed_presenters.sql",
     ]
 
 

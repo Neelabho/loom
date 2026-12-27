@@ -2199,6 +2199,11 @@ const POLICY_WORDS = new Map<string, (noun: PlaceNoun) => string>([
     (noun) =>
       `The source's owner reads it, and each member of this ${noun} who links their own account reads it through that account.`,
   ],
+  [
+    "presenters_listed",
+    (noun) =>
+      `Someone reads a copy only if they can see this ${noun}, presented their own account to the source, and their account's last listing held the item.`,
+  ],
 ]);
 
 // The same rules in a list's few words: who reads the copies.
@@ -2207,6 +2212,7 @@ const POLICY_SHORT = new Map<string, string>([
   ["source_permission_checked", "Per provider permissions"],
   ["owner_only", "Its owner"],
   ["current_team_access", "Its owner and linked members"],
+  ["presenters_listed", "Presenters who can open it"],
   ["unavailable", "Nobody for now"],
 ]);
 
