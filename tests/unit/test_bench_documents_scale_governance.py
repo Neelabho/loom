@@ -282,6 +282,10 @@ def test_a_legs_error_is_kept_on_its_row_beside_its_misses() -> None:
     assert leg.misses == ["a write was lost", "not built: the server lacks grants.create.dry_run"]
     leg = _leg()
     with gov.recorded(leg):
+        raise dsc.Withheld("vector_method_report_share changed during the run")
+    assert leg.withheld == "vector_method_report_share changed during the run"
+    leg = _leg()
+    with gov.recorded(leg):
         leg.miss("a write was lost")
         raise KeyError("rows")
     assert leg.misses == ["a write was lost", "KeyError: 'rows'"]
@@ -541,8 +545,8 @@ def test_a_server_without_grant_previews_withholds_the_zone_loss_trials_alone(
     monkeypatch.setattr(gov, "zone_trial", lambda *a: pytest.fail("no trial runs"))
     leg = _leg()
     gov.zone_loss(leg, gov.parse_shape(_shape("two_replica")))
-    assert leg.parts_withheld == ["zone-loss trials: the server lacks grants.create"]
-    assert leg.measured["zone_loss"] == {"withheld": "the server lacks grants.create"}
+    assert leg.parts_withheld == ["zone-loss trials: not built: the server lacks grants.create"]
+    assert leg.measured["zone_loss"] == {"withheld": "not built: the server lacks grants.create"}
     assert leg.misses == [] and leg.row()["verdict"] == "withheld"
     shared = _leg()
     gov.zone_loss(shared, gov.parse_shape(_shape("shared")))
@@ -874,7 +878,9 @@ def test_the_label_sets_go_where_the_memory_authority_reads_them(
     rows = [args for _sql, args in pg.sent]
     assert [r[2] for r in rows] == [-(2**63) + 5, 7]
     assert set_ids.u64(rows[0][2]) == 2**63 + 5
-    assert rows[0] == (gov.ds.ORG, "a~derived", -(2**63) + 5, ["lab-in-0#0", "lab-in-1#0"], "bench")
+    entries = ["lab-in-0#0", "lab-in-1#0"]
+    # A set that carries no item set: item set id 0 and item count 0.
+    assert rows[0] == (gov.ds.ORG, "a~derived", -(2**63) + 5, entries, "bench", 0, 0)
     assert gov.has_label_sets(run, "postgres")  # type: ignore[arg-type]
     assert "to_regclass('loom.label_sets')" in pg.sent[-1][0]
     gov.write_label_sets(run, "clickhouse", ["a"], sets)  # type: ignore[arg-type]
@@ -926,9 +932,9 @@ def _status(**over: Any) -> dict[str, Any]:
 
 
 def test_each_revoke_target_gets_back_the_method_it_had() -> None:
-    assert gov.method_to_restore(dsc.whole_scope(_status())) == "hnsw"
+    assert gov.method_to_restore(dsc.scope_status(_status())) == "hnsw"
     followed = _status(source="default", configured="codes_first")
-    assert gov.method_to_restore(dsc.whole_scope(followed)) == "default"
+    assert gov.method_to_restore(dsc.scope_status(followed)) == "default"
     assert gov.method_to_restore({}) == "default"
     answers = {"a": _status(), "b": followed}
 

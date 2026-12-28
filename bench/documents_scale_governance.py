@@ -283,18 +283,19 @@ def progress(leg: str, step: str, figure: Any) -> None:
 
 @contextmanager
 def recorded(leg: Leg) -> Iterator[None]:
-    """The leg's error kept on its own row beside the misses it recorded: a server that
-    lacks what the leg measures withholds a leg that has missed nothing yet, any other
-    error is a miss. The spend cap goes on to `run_legs`, which stops the run there."""
+    """The leg's error kept on its own row beside the misses it recorded: what withholds
+    a leg in the class run (`dsc.WITHHOLDS`), such as a server that lacks what the leg
+    measures, withholds a leg that has missed nothing yet, and any other error is a miss.
+    The spend cap goes on to `run_legs`, which stops the run there."""
     try:
         yield
     except dsc.SpendCapReached:
         raise
-    except dsc.NotBuilt as e:
+    except dsc.WITHHOLDS as e:
         if leg.misses:
-            leg.miss(f"not built: {e}")
+            leg.miss(str(e))
         else:
-            leg.withheld = f"not built: {e}"
+            leg.withheld = str(e)
     except Halt as e:
         leg.miss(str(e))
     except Exception as e:  # noqa: BLE001 — a leg's error is one more miss on its own row
@@ -2384,7 +2385,7 @@ def sample_writes(
 
 
 def method_to_restore(scope: Mapping[str, Any]) -> str:
-    """The method that puts a documents scope back as it was (`dsc.whole_scope`): its own
+    """The method that puts a documents scope back as it was (`dsc.scope_status`): its own
     override, or `default`, which clears the override a leg set, where it followed the
     class default."""
     configured = scope.get("configured")
@@ -2399,7 +2400,7 @@ def methods_kept(api: Api, namespaces: Sequence[str]) -> Iterator[None]:
     ends (`method_to_restore`); one the server will not take back is named."""
     before = {
         ns: method_to_restore(
-            dsc.whole_scope(
+            dsc.scope_status(
                 api.ok(
                     "knowledge.vector_search_status",
                     {"org": ds.ORG, "namespace": ns, "vector_class": "documents"},

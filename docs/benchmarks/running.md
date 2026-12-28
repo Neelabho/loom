@@ -2001,13 +2001,13 @@ in its table's definition, so the run reports it and sets nothing for it.
 
 Three legs of the class run run only when `--leg` names them, after every other leg and
 in this order, each beside the load mix with one row under `legs.<leg>.leg` of the class
-report. A leg is `withheld` when a precondition refuses it or the server lacks an op or
-field it needs, `unresolved` when the mix beside one of its parts was withheld (a missed
-rate, the spend cap, an unread spend or an entry that is not built, each named) or could
-not bound a knowledge read against its target, and `fail` on any miss; an error part-way
-is one more miss on the leg's own row, beside the misses it already recorded. A part
-that a precondition alone refuses is withheld while the others run, and the leg then
-cannot pass:
+report. A leg is `withheld` when a precondition refuses it, the server lacks an op or
+field it needs, or a setting it moves changed during the run, `unresolved` when the mix
+beside one of its parts was withheld (a missed rate, the spend cap, an unread spend or an
+entry that is not built, each named) or could not bound a knowledge read against its
+target, and `fail` on any miss; an error part-way is one more miss on the leg's own row,
+beside the misses it already recorded. A part that a precondition alone refuses is
+withheld while the others run, and the leg then cannot pass:
 
 ```bash
 PYTHONPATH=$PWD .venv/bin/python bench/documents_scale_class.py --capacity-class 10m \
