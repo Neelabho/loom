@@ -5557,3 +5557,57 @@ async def test_a_search_another_op_makes_keeps_its_order(
     asked = _asked()
     asked._serve_line = line
     assert _keys(await handle_memory_search(asked)) == ["x", "y", "a"]
+
+
+@pytest.mark.usefixtures("pages")
+async def test_a_parked_page_reads_its_upstream_notes_beside_its_guidance(
+    world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.memory.app.search import guidance, output
+
+    _hold(world, a=(HERE,), b=(HERE,), c=(HERE,), d=(HERE,))
+    first = await handler.handle_memory_search_op(_asked(top_k=2, paging=True))
+    assert _keys(first) == ["a", "b"] and first.next_page
+    # Only the guidance reads the protection marks.
+    guiding = asyncio.Event()
+    moves: list[bool] = []
+    protected = guidance.mark_protected
+
+    async def protecting(org: str, pairs: Any, *, timeout_s: float) -> Any:
+        guiding.set()
+        return await protected(org, pairs, timeout_s=timeout_s)
+
+    async def flag(input: Any, hits: list[Any], *, move: bool) -> None:
+        await guiding.wait()
+        moves.append(move)
+
+    patch_handler_name(monkeypatch, "mark_protected", protecting)
+    monkeypatch.setattr(output, "flag_upstream", flag)
+    second = handler.handle_memory_search_op(_asked(top_k=2, paging=True, page=first.next_page))
+    assert _keys(await asyncio.wait_for(second, 5)) == ["c", "d"]
+    assert moves == [False]
+
+
+@pytest.mark.usefixtures("pages")
+async def test_a_parked_page_reads_the_upstream_notes_of_the_rows_it_serves(
+    world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.memory.app.search import output
+
+    _hold(world, a=(HERE,), b=(HERE,), c=(HERE,), d=(HERE,))
+    first = await handler.handle_memory_search_op(_asked(top_k=2, paging=True))
+    flagged: list[str] = []
+
+    async def stale_flags(org: str, namespace: str, hits: list[Any]) -> list[bool]:
+        return [h.memory_key == "d" for h in hits]
+
+    async def flag(input: Any, hits: list[Any], *, move: bool) -> None:
+        flagged.extend(h.memory_key for h in hits)
+
+    monkeypatch.setattr(output.pg_validation, "stale_flags", stale_flags)
+    monkeypatch.setattr(output, "flag_upstream", flag)
+    second = await handler.handle_memory_search_op(
+        _asked(top_k=2, paging=True, page=first.next_page)
+    )
+    assert _keys(second) == ["c"]
+    assert flagged == ["c"]
