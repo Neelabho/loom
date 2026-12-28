@@ -3865,14 +3865,18 @@ The confirm then writes:
   dropped; once the label names nothing, it moves from the shadow to the target, and the
   target's webhooks are sent `memory.revised` when the key's version there is live or is
   the deletion the row's revision left unannounced, else `memory.written`;
-- a kept row: a copy into the target over `memory.set`'s path with neither its items nor its
-  kept entry, read by every reader of the target; the kept row stays as it was. A kept
+- a kept row: a copy into the target over `memory.set`'s path with neither its items nor
+  its kept entry, read by every reader of the target; the kept row stays as it was. A kept
   row whose label also names namespaces is copied into the target's shadow under its own
-  name, where the copy is its next version. A copy that merges into a row of the target
-  that states the value already stores nothing, and the confirm is refused 409
-  `already_stated`, with nothing recorded. A value whose text the read did not carry
-  cannot be copied as it is: once the checks above pass, the preview and the confirm
-  refuse it 422;
+  name, where the copy is its next version. The copy declares the row's class where that
+  is `external`, `imported` or `derived`, and `imported` for a row that stores none, so
+  text from outside Loom stays marked. The copy of an `extracted` or `observed` row
+  carries a trace prefix that implies the class and names nothing; any other copy carries
+  no trace, since its new readers may not be served what a trace names. A copy that merges
+  into a row of the target that states the value already stores nothing, and the confirm
+  is refused 409 `already_stated`, with nothing recorded. A value whose text the read did
+  not carry cannot be copied as it is: once the checks above pass, the preview and the
+  confirm refuse it 422;
 - a new write: stored in the target with neither the items nor a kept entry. A write that
   merges into a row the target already states stores nothing, and its confirm is refused
   409 `already_stated` as a copy's is. A write sent with `proposed` is refused 422

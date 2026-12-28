@@ -23,6 +23,7 @@ from server.memory.api.models_crud import MemoryUpdateByIdInput
 from server.memory.api.models_labels import Disclosure, DisclosurePreview
 from server.memory.app import disclose_row, disclosure
 from server.memory.domain.labels import RevisedRow
+from server.memory.domain.provenance import class_from_trace
 from tests.unit.memory_rows import memory_head
 
 PERSON = "ana@acme.example"
@@ -143,6 +144,7 @@ def kept(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
         entities=[],
         confidence=1.0,
         source_trace="",
+        source_class="asserted",
         valid_at=None,
         valid_to=None,
         sensitivity="",
@@ -231,6 +233,55 @@ def test_a_kept_rows_copy_is_a_write_of_its_key_into_the_target(
     assert (copy.memory_key, copy.value, copy.tags) == ("deploy-day", "Ship Friday.", ["plan"])
     # The copy carries the row's label without its kept entry, and the items it discloses.
     assert (copy._label.entries, copy._disclosed) == (("kb",), (P,))
+
+
+# Fails when a kept row's copy stores text from outside Loom as text its publisher stated,
+# declares a class only the server decides, loses the marker that says its text was
+# extracted, or hands the target's readers what a trace names.
+@pytest.mark.parametrize(
+    ("stored", "trace", "declared", "carried"),
+    [
+        ("external", "https://wiki.example.com/roadmap", "external", ""),
+        ("imported", "curated_doc://gdrive:plans/roadmap", "imported", ""),
+        ("derived", "", "derived", ""),
+        ("", "", "imported", ""),  # a row that stores no class reads as copied text
+        ("asserted", "wiki:plans/roadmap", None, ""),
+        ("asserted", "correction:c1", None, ""),
+        ("external", "conversation:s1", "external", ""),
+        ("extracted", "conversation:s1", None, "conversation:"),
+        ("extracted", "pipeline:set_from_messages|prompt=p1", None, "pipeline:set_from_messages"),
+        ("observed", "observe.extract:event:k1>k2", None, "observe.extract:event"),
+        ("observed", "observe.extract:hint", None, "observe.extract:"),
+        # A pin that restates the value stores the trace it names and keeps the class.
+        ("extracted", "https://wiki.example.com/plan", None, "conversation:"),
+        ("extracted", "okf:plans/roadmap", None, "conversation:"),
+        ("observed", "", None, "observe.extract:"),
+    ],
+)
+def test_a_kept_rows_copy_keeps_its_class_and_names_no_source(
+    monkeypatch: pytest.MonkeyPatch, stored: str, trace: str, declared: str | None, carried: str
+) -> None:
+    row = memory_head(
+        org="acme",
+        namespace="t~derived",
+        memory_key="deploy-day",
+        value="Ship Friday.",
+        input_namespaces=["kb", f"user:{PERSON}#kept"],
+        source_class=stored,
+        source_trace=trace,
+    )
+    sent: list[Any] = []
+
+    async def write(copy: Any, *, op: str, retry_what: str) -> Any:
+        sent.append(copy)
+        return SimpleNamespace(noop=False, merged_into_key="", _row={"memory_id": "m2"})
+
+    monkeypatch.setattr(disclose_row, "handle_memory_set", write)
+    asyncio.run(disclose_row._publish_copy(row, "t", (P,)))
+    (copy,) = sent
+    assert (copy.source_class, copy.source_trace) == (declared, carried)
+    if stored in ("extracted", "observed"):
+        assert class_from_trace(copy.source_trace) == stored
 
 
 # Fails when a disclosure through a request binds another target than the request's the

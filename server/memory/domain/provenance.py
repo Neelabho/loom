@@ -424,6 +424,13 @@ def class_from_trace(source_trace: str) -> str:
     return "imported" if _states_memory(s) else ""
 
 
+def class_marker(source_trace: str) -> str:
+    """The prefix of `source_trace` that implies its class, without what the trace names;
+    '' for a trace that implies none by its prefix."""
+    s = trace_body(source_trace).strip().removeprefix(AMEND_TRACE).strip()
+    return next((prefix for prefix, _ in _TRACE_PREFIXES if s.startswith(prefix)), "")
+
+
 def is_okf_trace(source_trace: str | None) -> bool:
     """Whether `source_trace` is an OKF import's: its body starts with `OKF_TRACE_PREFIX`,
     behind a set-aside prefix and before a move marker. The trace of another import, such
