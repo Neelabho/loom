@@ -1348,6 +1348,29 @@ def test_a_graph_is_waited_for_until_its_scope_serves_it_ready(
     assert (got["serving"], got["phase"]) == ("hnsw", "ready")
 
 
+def test_every_scope_is_set_before_the_first_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    statuses = {
+        "ns-a": iter([_status("codes_first", "building"), _status("hnsw", "ready")]),
+        "ns-b": iter([_status("hnsw", "ready")]),
+    }
+
+    def handle(path: str, body: dict[str, Any]) -> httpx.Response:
+        if path == "/v1/knowledge.vector_search_status":
+            answer = next(statuses[body["namespace"]], None) or pytest.fail("polled on")
+            return httpx.Response(200, json=answer)
+        if path == "/v1/admin/workers.status":
+            return httpx.Response(200, json={"workers": {dsc.GRAPH_BUILDER: {"state": "healthy"}}})
+        return httpx.Response(200, json=_status("codes_first", "queued"))
+
+    sent = _serve(monkeypatch, handle)
+    got = dsc.set_methods(_run(), ["ns-a", "ns-b"], "hnsw")
+    assert {ns: s["phase"] for ns, s in got.items()} == {"ns-a": "ready", "ns-b": "ready"}
+    paths = [path.rsplit("/", 1)[-1] for path, _body in sent]
+    # A dry run and a set of each scope, then the waits.
+    assert paths[:4] == ["knowledge.vector_search_set"] * 4
+    assert paths.count("knowledge.vector_search_status") == 3
+
+
 def test_a_failed_graph_build_is_withheld_naming_its_reason(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

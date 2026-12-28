@@ -13,11 +13,13 @@ report reads.
   governance journal within `JOURNAL_LAND_S`.
 - `labelled`: derived-shadow rows at 10% and then 50% of each target, copied from the
   target's own rows with label sets the bench writes; the knowledge reads keep their
-  targets, a read inside a run costs at most `RUN_READ_ADDED_P95_MS` more at p95, and the
-  vector status and report list the shadows. Then a grant to everyone behind 100 targets'
-  rows is revoked, once with each target on a graph and once on the compressed scan: the
-  reads keep their targets, a holder's statements carry no removal condition, no row
-  moves and no write fails.
+  targets, a read inside a run costs at most `RUN_READ_ADDED_P95_MS` more at p95, the
+  vector status lists the shadows, and the vector report each one whose rows reach the
+  lowest report share. Then a grant to everyone behind 100 targets' rows is revoked,
+  once with each target on a graph and once on the compressed scan: the reads keep their
+  targets, a holder's statements carry no removal condition, no row moves, no write
+  fails, and rows written after reading the revoked input leave the reach of a reader
+  who does not hold it.
 - `governance` (`--plan-rates`; runs last, since it erases the largest collection):
   92 days of audit and receipt history at the planned rates, a user, a person with items
   in hundreds of namespaces and derived rows of every kind, derived memories, documents
@@ -90,10 +92,13 @@ from server.core import governance_journal_store as journal_store
 from server.core.naming import shadow_of
 from server.core.replicas import CLUSTER_SQL
 from server.core.set_ids import set_id
+from server.core.vectors.index.classes import DERIVED_SCOPE
+from server.erasure.api.erasure import ErasureExportInput
 from server.erasure.app.speaker_preview import MAX_DECISIONS_LISTED
 from server.erasure.domain.speaker_match import QUOTE_RUN
 from server.knowledge.domain.discussion import TURN_MAPPED_DOC_SQL
 from server.knowledge.domain.legal_holds import parse_hold_label
+from server.memory.api.ops_loom_search import search as search_op
 from server.memory.app.decision_cascade import DISCOVERY_EVERY, ROTATE_EVERY_S
 from server.memory.domain.labels import run_key
 from server.memory.domain.lineage import EXTRACTOR_AGENT, citation_prefix
@@ -149,7 +154,10 @@ PROBE_RATE: Final = 2.0  # probe searches and writes a second beside a stop
 PAIRED_CALLS: Final = 500  # each side of the run-read cost, interleaved at 1 a second
 REPORT_SAMPLE: Final = 20
 REPORT_SHARE_SETTING: Final = "vector_method_report_share"
-REPORT_SHARE: Final = 0.01  # low enough that the report lists every scope
+CLEAR_SHARE_SETTING: Final = "vector_method_clear_share"
+SHARE_STEP: Final = 0.01  # the report share above the clear share, which must stay below it
+WATCH_PASSES: Final = 2  # the first pass to end after a change may have read the settings before
+WATCH_WAIT_S: Final = 1_200.0  # the threshold watch passes every 300 s, each within 200 s
 REVOKE_TARGETS: Final = 100
 REVOKE_SHARE: Final = 0.1  # of the largest collection, spread over the targets' shadows
 SAMPLE_WRITES: Final = 100
@@ -159,7 +167,6 @@ LABEL_INPUTS: Final = 8
 LABEL_SETS: Final = 16
 DISK_SLACK: Final = 1.2
 EXPORT_CAP_SETTING: Final = "compliance_export_max_bytes"
-EXPORT_CAP_DEFAULT: Final = 2_147_483_648
 ORG_PREVIEW_SETTING: Final = "erasure_preview_org_max_namespaces"
 RECEIPTS_SETTING: Final = "audit_reads_required"
 VERIFIER_INTERVAL_SETTING: Final = "audit_verifier_interval_seconds"
@@ -170,10 +177,13 @@ VERIFY_OPEN_FOR_S: Final = 1_800
 AUDIT_TEMPLATES: Final = 1_000
 INSERT_BATCH: Final = 100_000  # rows one direct insert sends
 SEED_RATE: Final = 100.0  # the user export's ledger calls a second
-SECTION_LIMIT: Final = 10_000  # erasure.export's default `section_limit`
+SECTION_LIMIT: Final = ErasureExportInput.model_fields["section_limit"].default
 UNAVAILABLE: Final = "read_receipts_unavailable"
 REPLICA_REFUSALS: Final = ("TOO_FEW_LIVE_REPLICAS", "Code: 285")
 RUN_HEADER: Final = "X-Loom-Run-Id"  # the one way a read joins a run
+# Where a `search.query` answer holds its hits: the paths its reply shape names (the op
+# declares one).
+SEARCH_RESULTS: Final[tuple[str, ...]] = search_op.reply_shape.paths  # type: ignore[union-attr]
 ROOT: Final = Path(__file__).resolve().parents[1]
 DATABASE: Final = "loom"  # the database every statement here names its tables in
 # The ops and request fields a leg needs beyond what every build serves: it is withheld,
@@ -655,8 +665,19 @@ def need_load(run: dsc.ClassRun) -> dsl.LoadRun:
     return run.load
 
 
+def server_env(run: dsc.ClassRun) -> dict[str, str]:
+    """The environment of a server process the leg runs: the run's settings alone, with no
+    env file, so it reads the deployment under test."""
+    return {**os.environ, **run.env, "LOOM_ENV_FILE": ""}
+
+
 def mint_token(
-    subject: str, namespaces: Sequence[str], role: str = "viewer", *, person: bool = False
+    run: dsc.ClassRun,
+    subject: str,
+    namespaces: Sequence[str],
+    role: str = "viewer",
+    *,
+    person: bool = False,
 ) -> str:
     """A token for a fresh subject of the bench org, minted with the deployment's key: a
     person's with `person`, else a bot's."""
@@ -679,6 +700,7 @@ def mint_token(
                 "1",
                 *(["--user-token"] if person else []),
             ],
+            env=server_env(run),
             text=True,
             timeout=ACTION_TIMEOUT_S,
         )
@@ -694,11 +716,11 @@ def claim(token: str, name: str) -> str:
     return str(claims.get(name) or "")
 
 
-def writer_token(prefix: str, namespaces: Sequence[str]) -> str:
+def writer_token(run: dsc.ClassRun, prefix: str, namespaces: Sequence[str]) -> str:
     """A writer token for a fresh bot subject: one that can write records its reads,
     under the run its request names and its token's run, so a run it begins holds the
     reads it sends inside it."""
-    return mint_token(f"{prefix}-{uuid.uuid4().hex[:8]}", namespaces, "writer")
+    return mint_token(run, f"{prefix}-{uuid.uuid4().hex[:8]}", namespaces, "writer")
 
 
 def revoke(base_url: str, token: str) -> httpx.Response:
@@ -709,8 +731,8 @@ def revoke(base_url: str, token: str) -> httpx.Response:
 
 def server_version(base_url: str) -> str:
     try:
-        r = httpx.get(f"{base_url.rstrip('/')}/v1/health", timeout=30)
-        return str(r.json().get("version") or r.json().get("build") or "")
+        health = httpx.get(f"{base_url.rstrip('/')}/v1/health", timeout=30).json()
+        return str(health.get("version") or health.get("build") or "")
     except (httpx.HTTPError, ValueError):
         return ""
 
@@ -725,12 +747,14 @@ def storage_authority(base_url: str) -> Authority:
     return named  # type: ignore[no-any-return]
 
 
-def search_body(namespace: str, query: str, **extra: Any) -> dict[str, Any]:
-    return {"org": ds.ORG, "namespace": namespace, "query": query, "top_k": 10, **extra}
-
-
-def hits(answer: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    return list(answer.get("results") or answer.get("hits") or [])
+def section_hits(answer: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The hits of a `search.query` answer, or of the `loom_search` tool, which serves it:
+    each section's results, at the paths the op's reply shape names."""
+    out: list[Mapping[str, Any]] = []
+    for path in SEARCH_RESULTS:
+        section, key = path.split(".")
+        out += (answer.get(section) or {}).get(key) or []
+    return out
 
 
 def register_body(namespace: str, **extra: Any) -> dict[str, Any]:
@@ -816,11 +840,15 @@ def beside_mix[T](
 ) -> tuple[Window, T]:
     """`extra` beside the load mix for `seconds`, its consumer classes under `headers`
     where given. The mix reads only the load test's own namespaces, which no leg writes
-    to or erases."""
+    to or erases. The spend is read before the mix, so its plan has only the cap the leg
+    left, seeding included, and after it, so a window that reached the cap stops the leg
+    (`dsc.SpendCapReached`)."""
     load = need_load(run)
     if headers:
         load = replace(load, headers={**load.headers, **headers})
+    run.charge()
     report, got = asyncio.run(dsl.run_mix(load, dsc.mix_plan(run, seconds), run.mirrored, extra))
+    run.charge()
     return Window(name, report), got
 
 
@@ -945,7 +973,7 @@ def probe_calls(
     """Probe `i` beside a stop: a search inside the run under `reader`, a bot that can
     write (one that only reads records nothing), and a memory write under `writer`."""
     rid = request_id("failover", step, i)
-    read = call("search.query", search_body(ds.NS_A, query), reader, rid, run_id)
+    read = call("search.query", dsc.search_body(ds.NS_A, query), reader, rid, run_id)
     write = {
         "org": ds.ORG,
         "namespace": ds.NS_BACKFILL,
@@ -1141,7 +1169,7 @@ def stops(leg: Leg, shape: Shape) -> None:
     The reads and the run go under a writer bot minted for the leg, whose reads the run
     records."""
     run = leg.run
-    prober = writer_token("bench-probe", [ds.NS_A])
+    prober = writer_token(run, "bench-probe", [ds.NS_A])
     api, begins = admin_api(run), Api(run.base_url, prober)
     workers = {w.name for w in shape.source_workers}
     try:
@@ -1305,6 +1333,12 @@ def grant_state(
     return int(row) > 0, int(outbox) > 0
 
 
+def token_read_miss(status: int) -> str:
+    """'' when a token read before its revocation: one refused from the start proves
+    nothing by its refusal after."""
+    return "" if status == 200 else f"the token answered {status} before its revocation"
+
+
 def trial_misses(token_status: int, public_status: int, outcome: str) -> list[str]:
     """A zone-loss trial's misses: a revoked token answered other than 401, a public
     search that neither served nor refused the collection as unreadable, and a grant
@@ -1326,13 +1360,16 @@ def zone_trial(leg: Leg, shape: Shape, n: int) -> dict[str, Any]:
     api = admin_api(run)
     try:
         collection, term = new_collection(api, "zone-loss")
-        token = mint_token(f"bench-zone-{uuid.uuid4().hex[:8]}", [ds.NS_A])
+        token = mint_token(run, f"bench-zone-{uuid.uuid4().hex[:8]}", [ds.NS_A])
         trial: dict[str, Any] = {"collection": collection}
         holder = Api(run.base_url, token)
         trial["token_read"] = holder.post(
-            "knowledge.search", search_body(ds.NS_A, "status")
+            "knowledge.search", dsc.search_body(ds.NS_A, "status")
         ).status_code
         holder.close()
+        if why := token_read_miss(trial["token_read"]):
+            trial["miss"] = why
+            return trial
         trial["revoke"] = revoke(run.base_url, token).status_code
         grant_rid = request_id("failover", step, "grant")
         confirmed = grant_public(api, collection, grant_rid)
@@ -1347,18 +1384,18 @@ def zone_trial(leg: Leg, shape: Shape, n: int) -> dict[str, Any]:
             revoked = Api(node.url, token)
             try:
                 trial["token_after"] = revoked.post(
-                    "knowledge.search", search_body(ds.NS_A, "status")
+                    "knowledge.search", dsc.search_body(ds.NS_A, "status")
                 ).status_code
                 listing = survivor.ok("grants.list", {"org": ds.ORG, "namespace": collection})
                 listed = any(g.get("subject") == "public" for g in listing.get("rows") or [])
                 found = survivor.post(
                     "search.query",
-                    search_body(collection, term, audience="public"),
+                    dsc.search_body(collection, term, audience="public"),
                     request_id("failover", step, "public"),
                 )
                 trial["public_status"] = found.status_code
                 public_hit = found.status_code == 200 and any(
-                    collection == h.get("namespace") for h in hits(_json(found))
+                    term in str(h.get("source_uri")) for h in section_hits(_json(found))
                 )
                 row, outbox = grant_state(
                     run, shape, shape.replica_outside(zone), collection, grant_rid, step
@@ -1404,12 +1441,12 @@ def receipts_miss(kind: ShapeKind, status: int, answer: Mapping[str, Any]) -> st
     if kind == "two_replica":
         if status != 503 or UNAVAILABLE not in said:
             return f"answered {status}, not 503 {UNAVAILABLE}"
-        if hits(answer) or answer.get("answer") or answer.get("items"):
+        if section_hits(answer) or answer.get("answer") or answer.get("items"):
             return "the refusal carries what was read"
         return ""
     if status != 200:
         return f"answered {status} with a replica stopped"
-    if not (hits(answer) or answer.get("citations") or answer.get("content")):
+    if not (section_hits(answer) or answer.get("citations") or answer.get("content")):
         return "answered with no hit or citation"
     return ""
 
@@ -1424,7 +1461,7 @@ async def receipt_reads(run: dsc.ClassRun, step: str) -> list[tuple[str, str, in
         rid = request_id("failover", step, "bot")
         r = await http.post(
             "/v1/search.query",
-            json=search_body(ds.NS_A, query),
+            json=dsc.search_body(ds.NS_A, query),
             headers={**load.headers["bot"], "X-Request-Id": rid},
         )
         out.append(("bot", rid, r.status_code, _json(r)))
@@ -1509,15 +1546,16 @@ def change_misses(replies: Mapping[str, httpx.Response]) -> list[str]:
 
 
 def land_misses(replied: Mapping[str, float], landed: Mapping[str, float | None]) -> list[str]:
-    """Each journal record's time from its change's reply to its landing, against
-    `JOURNAL_LAND_S`; `landed` None: it never landed."""
+    """Each journal record's time from its change's reply (`replied`, by record) to its
+    landing, against `JOURNAL_LAND_S`; `landed` None: it never landed."""
     out = []
     for record, at in landed.items():
-        kind_reply = replied.get(record, min(replied.values(), default=0.0))
         if at is None:
             out.append(f"journal record {record} did not land")
-        elif at - kind_reply > JOURNAL_LAND_S:
-            out.append(f"journal record {record} landed {at - kind_reply:.0f} s after its change")
+        elif at - replied[record] > JOURNAL_LAND_S:
+            out.append(
+                f"journal record {record} landed {at - replied[record]:.0f} s after its change"
+            )
     return out
 
 
@@ -1553,7 +1591,7 @@ def journal_landed(
     env file, so it reads the journal store of the deployment under test."""
     done = subprocess.run(
         [sys.executable, "-c", LANDED_SCRIPT, str(deadline_s), *ids],
-        env={**os.environ, **run.env, "LOOM_ENV_FILE": ""},
+        env=server_env(run),
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -1623,7 +1661,18 @@ def restrictive_changes(leg: Leg, shape: Shape) -> None:
             },
         )
         memory_id = str(written["memory_id"])
-        token = mint_token(f"bench-restrictive-{uuid.uuid4().hex[:8]}", [namespace])
+        token = mint_token(run, f"bench-restrictive-{uuid.uuid4().hex[:8]}", [namespace])
+        reads = Api(run.base_url, token)
+        try:
+            part["token_before"] = reads.post(
+                "knowledge.search", dsc.search_body(namespace, "held")
+            ).status_code
+        finally:
+            reads.close()
+        if why := token_read_miss(part["token_before"]):
+            leg.miss(f"{step}: {why}")
+            leg.keep(f"restrictive.{shape.authority}", part)
+            return
         t0 = datetime.now(UTC)
         with stopped(shape, shape.replicas[1].name):
             replies = {"revocation": revoke(run.base_url, token)}
@@ -1654,7 +1703,7 @@ def restrictive_changes(leg: Leg, shape: Shape) -> None:
             hold = _json(replies["legal hold"]).get("hold") or {}
             reads = Api(run.base_url, token)
             part["token_after"] = reads.post(
-                "knowledge.search", search_body(namespace, "held")
+                "knowledge.search", dsc.search_body(namespace, "held")
             ).status_code
             reads.close()
             got = api.post(
@@ -1681,9 +1730,7 @@ def restrictive_changes(leg: Leg, shape: Shape) -> None:
             if not kinds:
                 leg.miss(f"{step}: the changes wrote no governance journal record")
             landed = journal_landed(run, list(kinds), JOURNAL_LAND_S * 2)
-            by_record = {
-                r: replied.get(_change_of(k), min(replied.values())) for r, k in kinds.items()
-            }
+            by_record = {r: replied[_change_of(k)] for r, k in kinds.items()}
             leg.check(step, land_misses(by_record, landed))
             part["journal"] = {
                 r: None if at is None else round(at - by_record[r], 1) for r, at in landed.items()
@@ -1766,6 +1813,13 @@ def failover_parts(leg: Leg, shape: Shape) -> None:
 LAB_INPUT: Final = "lab-in-{}"
 LAB_REVOKE: Final = "lab-rev"
 LAB_PREFIX: Final = "labelled/"
+# The input whose entry a sample write's label keeps beside the revoked input's removal:
+# a label that names a namespace stores the write in its target's derived shadow.
+LAB_KEPT: Final = LAB_INPUT.format(0)
+# The one document of the revoked and the kept input, which the sample writer reads.
+LAB_READ_URI: Final = "lab-read/doc"
+LAB_READ_TERM: Final = "labreadterm"
+SAMPLE_TEXT: Final = "sample row {} written after reading the revoked input"
 SHADOW_RE: Final = r"^.+~derived$"
 
 
@@ -1869,10 +1923,23 @@ def labelled_withheld(run: dsc.ClassRun, targets: Mapping[str, int], authority: 
 
 
 def ensure_inputs(run: dsc.ClassRun, api: Api) -> list[str]:
-    """The input namespaces registered once, as label entries `<name>#<incarnation>`."""
+    """The input namespaces registered once, as label entries `<name>#<incarnation>`, and
+    the revoked and the kept input each holding the document the sample writer reads
+    (`sample_writes`)."""
     names = [LAB_INPUT.format(i) for i in range(LABEL_INPUTS)]
     for name in [*names, LAB_REVOKE]:
         register(api, name)
+    for name in (LAB_REVOKE, LAB_KEPT):
+        api.ok(
+            "knowledge.add",
+            {
+                "org": ds.ORG,
+                "namespace": name,
+                "source_uri": LAB_READ_URI,
+                "title": LAB_READ_TERM,
+                "content": f"{LAB_READ_TERM} is the document of {name} the sample writer reads.",
+            },
+        )
     held = incarnations(run, names)
     return [f"{n}#{held[n]}" for n in names]
 
@@ -1892,7 +1959,7 @@ def label_readers(run: dsc.ClassRun) -> dict[str, dict[str, str]]:
     for consumer in READER_CLASSES:
         held = random.Random(consumer).sample(names, LABEL_INPUTS // 2)
         subject = claim(token_of(load.headers[consumer]), "sub")
-        token = mint_token(subject, [*dsl.CLASS_NAMESPACES[consumer], *held])
+        token = mint_token(run, subject, [*dsl.CLASS_NAMESPACES[consumer], *held])
         out[consumer] = {**load.headers[consumer], "Authorization": f"Bearer {token}"}
     return out
 
@@ -2017,7 +2084,7 @@ def paired_call(i: int, step: str, query: str, run_id: str, *, inside: str, outs
     and so records its reads, an odd one under `outside`, the load test's read-only bot,
     which records nothing; their difference is what the record costs."""
     rid = request_id("labelled", step, i)
-    body = search_body(ds.NS_A, query)
+    body = dsc.search_body(ds.NS_A, query)
     if i % 2 == 0:
         return call("search.query", body, inside, rid, run_id)
     return call("search.query", body, outside, rid)
@@ -2047,20 +2114,49 @@ async def paired_reads(run: dsc.ClassRun, run_id: str, step: str, inside: str) -
     return got
 
 
-def derived_scope_listed(status: Mapping[str, Any]) -> bool:
-    """Whether a documents status lists a derived scope with its parts and loaded bytes."""
+def derived_scope(status: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The derived scope of a documents `knowledge.vector_search_status` answer, with the
+    shadow's rows, which the status counts for an admin; None when it lists none or left
+    its rows uncounted. A shadow takes no graph, so the status reads no parts or loaded
+    bytes of it."""
     for c in status.get("classes") or []:
         for s in c.get("scopes") or []:
-            named = "derived" in str(s.get("scope") or "") or "derived" in str(s.get("label") or "")
-            if named and s.get("parts") is not None and s.get("memory_bytes") is not None:
-                return True
-    return False
+            if s.get("scope") == DERIVED_SCOPE and s.get("rows") is not None:
+                return dict(s)
+    return None
 
 
-def report_lists(entries: Iterable[Mapping[str, Any]], targets: Iterable[str]) -> list[str]:
-    """The targets whose derived scope the vector report does not list."""
-    listed = {e.get("namespace") for e in entries if e.get("scope") == "derived"}
-    return [t for t in targets if t not in listed]
+def report_due(scope: Mapping[str, Any], thresholds: Mapping[str, float], share: float) -> bool:
+    """Whether the threshold watch lists a derived scope at the report share `share`: its
+    rows reach that share of the row threshold of the scan it serves (`thresholds`, by
+    the keys of `dsc.THRESHOLD_SETTINGS`)."""
+    bound = thresholds["exact" if scope.get("serving") == "exact" else "codes"]
+    return int(scope["rows"]) >= share * bound
+
+
+def lowest_shares() -> tuple[float, float]:
+    """(clear share, report share) at the lowest the catalog takes: the clear share at its
+    floor and the report share `SHARE_STEP` above it, or at its own floor where that is
+    higher, since the clear share must stay below the report share."""
+    clear = dsc.bounds_of(CLEAR_SHARE_SETTING)[0]
+    return clear, round(max(dsc.bounds_of(REPORT_SHARE_SETTING)[0], clear + SHARE_STEP), 6)
+
+
+def judged_again(passes: Sequence[str | None]) -> bool:
+    """Whether the threshold watch has ended a pass that began after the first of
+    `passes`, the report's `last_pass_at` as read in turn from a change on: the second
+    pass to end after that first reading, since the first may have read the settings
+    before the change."""
+    first = passes[0] if passes else None
+    return len({p for p in passes[1:] if p and p != first}) >= WATCH_PASSES
+
+
+def report_page(api: Api, cursor: str | None = None) -> dict[str, Any]:
+    """A page of the documents vector report for the bench org."""
+    return api.ok(
+        "knowledge.vector_search_report",
+        {"org": ds.ORG, "vector_class": "documents", "page_size": 200, "cursor": cursor},
+    )
 
 
 def report_entries(api: Api) -> list[dict[str, Any]]:
@@ -2068,14 +2164,66 @@ def report_entries(api: Api) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     cursor = None
     while True:
-        page = api.ok(
-            "knowledge.vector_search_report",
-            {"org": ds.ORG, "vector_class": "documents", "page_size": 200, "cursor": cursor},
-        )
+        page = report_page(api, cursor)
         out += page.get("entries") or []
-        cursor = page.get("next_cursor")
-        if not cursor:
+        if not (cursor := page.get("next_cursor")):
             return out
+
+
+def wait_judged(api: Api) -> bool:
+    """Whether the threshold watch judges the scopes again under the settings in force
+    now (`judged_again`) within `WATCH_WAIT_S`, its passes read every `STATUS_POLL_S`."""
+    passes: list[str | None] = []
+    t0 = time.monotonic()
+    while True:
+        passes.append(report_page(api).get("last_pass_at"))
+        if judged_again(passes):
+            return True
+        if time.monotonic() - t0 >= WATCH_WAIT_S:
+            return False
+        time.sleep(STATUS_POLL_S)
+
+
+def report_lists(entries: Iterable[Mapping[str, Any]], targets: Iterable[str]) -> list[str]:
+    """The targets whose derived scope the vector report does not list."""
+    listed = {e.get("namespace") for e in entries if e.get("scope") == DERIVED_SCOPE}
+    return [t for t in targets if t not in listed]
+
+
+def report_check(
+    leg: Leg, step: str, api: Api, scopes: Mapping[str, Mapping[str, Any]]
+) -> dict[str, Any]:
+    """The derived `scopes` (by target) the threshold watch must list, read from the vector
+    report with the clear and report shares at their lowest: a miss for each it leaves
+    out, and for a watch that does not judge them again in time. A sample none of which
+    reaches the lowest report share proves nothing, and keeps the leg from passing."""
+    run = leg.run
+    clear, share = lowest_shares()
+    thresholds = {
+        k: float(run.setting(name.format("documents")))
+        for k, name in dsc.THRESHOLD_SETTINGS.items()
+    }
+    due = [t for t, s in scopes.items() if report_due(s, thresholds, share)]
+    if not due:
+        leg.parts_withheld.append(f"{step}: no sampled shadow reaches the report share {share}")
+        return {"report_share": share, "report_due": 0}
+    # The clear share is moved first and put back last: the catalog keeps it below the
+    # report share at every step.
+    with dsc.Sweep(run, [CLEAR_SHARE_SETTING]) as clears:
+        clears.set(CLEAR_SHARE_SETTING, clear)
+        with dsc.Sweep(run, [REPORT_SHARE_SETTING]) as reports:
+            reports.set(REPORT_SHARE_SETTING, share)
+            if not wait_judged(api):
+                idle = dsc.worker_idle(run, dsc.THRESHOLD_WATCH)
+                leg.miss(
+                    f"{step}: the threshold watch judged no scope again within "
+                    f"{WATCH_WAIT_S:.0f} s{f': {idle}' if idle else ''}"
+                )
+                return {"report_share": share, "report_due": len(due), "report_unlisted": None}
+            unlisted = report_lists(report_entries(api), due)
+    if unlisted:
+        leg.miss(f"{step}: the vector report lists no derived scope for {len(unlisted)} targets")
+    return {"report_share": share, "report_due": len(due), "report_unlisted": len(unlisted)}
 
 
 def labelled_phase(
@@ -2089,7 +2237,7 @@ def labelled_phase(
     cost beside it, and the reports."""
     run = leg.run
     step = f"labelled-{share}"
-    inside = writer_token("bench-paired", [ds.NS_A])
+    inside = writer_token(run, "bench-paired", [ds.NS_A])
     begins = Api(run.base_url, inside)
     api = admin_api(run)
     try:
@@ -2104,25 +2252,19 @@ def labelled_phase(
         judge_window(leg, window)
         if why := paired_miss(paired):
             leg.miss(f"{step}: {why}")
-        unlisted_status = [
-            ns
-            for ns in sample
-            if not derived_scope_listed(
+        scopes = {
+            ns: derived_scope(
                 api.ok(
                     "knowledge.vector_search_status",
                     {"org": ds.ORG, "namespace": ns, "vector_class": "documents"},
                 )
             )
-        ]
-        if unlisted_status:
-            leg.miss(f"{step}: no derived scope in the status of {len(unlisted_status)} targets")
-        with dsc.Sweep(run, [REPORT_SHARE_SETTING]) as sweep:
-            sweep.set(REPORT_SHARE_SETTING, REPORT_SHARE)
-            unlisted = report_lists(report_entries(api), sample)
-        if unlisted:
-            leg.miss(
-                f"{step}: the vector report lists no derived scope for {len(unlisted)} targets"
-            )
+            for ns in sample
+        }
+        listed = {ns: s for ns, s in scopes.items() if s is not None}
+        if unlisted_status := len(scopes) - len(listed):
+            leg.miss(f"{step}: no derived scope in the status of {unlisted_status} targets")
+        report = report_check(leg, step, api, listed)
         held = held_shadow_rows(run)
         leg.keep(
             f"phases.{share}",
@@ -2136,8 +2278,8 @@ def labelled_phase(
                 "outside_p95_ms": round(_pct(paired.outside, 0.95), 1),
                 "added_p95_ms": paired.added_p95_ms() if paired.inside and paired.outside else None,
                 "paired_failed": paired.failed,
-                "status_unlisted": len(unlisted_status),
-                "report_unlisted": len(unlisted),
+                "status_unlisted": unlisted_status,
+                **report,
             },
         )
     finally:
@@ -2248,9 +2390,9 @@ def revoke_call(
     if i % 5 in (0, 1) and held < HOLDER_SEARCHES:
         target = targets[held % len(targets)]
         rid = request_id("labelled", f"{step}-holder", held)
-        return "holder", target, call("search.query", search_body(target, query), holder, rid)
+        return "holder", target, call("search.query", dsc.search_body(target, query), holder, rid)
     if i % 5 in (2, 3):
-        body = search_body(public_ns, query, audience="public")
+        body = dsc.search_body(public_ns, query, audience="public")
         rid = request_id("labelled", step, f"public-{i}")
         return "public", public_ns, call("search.query", body, admin, rid)
     write = {
@@ -2335,19 +2477,43 @@ def revoke_misses(
     return misses
 
 
+def sample_label(
+    rows: Iterable[Sequence[Any]], targets: Sequence[str], removal: str
+) -> tuple[int, list[str]]:
+    """The label set and removal entries the sample writes were stored with, from their
+    rows (shadow, label set id, removal entries, rows): Halt unless every target's shadow
+    holds them, under one label, each carrying `removal`, the revoked input's entry, which
+    the revoke lapses."""
+    rows = list(rows)
+    reached = {str(r[0]) for r in rows}
+    if missing := [t for t in targets if shadow_of(t) not in reached]:
+        raise Halt(f"no sample write reached the shadow of {len(missing)} targets")
+    labels = {(int(sid), tuple(sorted(str(e) for e in removed))) for _ns, sid, removed, _n in rows}
+    if len(labels) != 1:
+        raise Halt(f"the sample writes were stored under {len(labels)} labels, not one")
+    [(sid, removed)] = labels
+    if removal not in removed:
+        raise Halt(f"the sample writes carry no {removal} entry: they carry {list(removed)}")
+    return sid, list(removed)
+
+
 def sample_writes(
     run: dsc.ClassRun, bot_token: str, targets: Sequence[str], step: str
 ) -> tuple[int, list[str]]:
-    """A bot that read the revoked input writes one document to each target, so the
-    server labels each into the target's shadow; the label set and removal entries it
-    stored."""
+    """A bot that read the revoked input and the kept one writes a document to each
+    target: the kept input's entry stores each in the target's shadow, and the revoked
+    input, which everyone reads, is removed from the label as the entry the revoke lapses.
+    The label set and removal entries the server stored (`sample_label`)."""
     bot = Api(run.base_url, bot_token)
     try:
-        bot.ok(
-            "knowledge.search",
-            search_body(LAB_REVOKE, "status"),
-            request_id("labelled", step, "read"),
-        )
+        for name in (LAB_REVOKE, LAB_KEPT):
+            read = bot.ok(
+                "knowledge.search",
+                dsc.search_body(name, LAB_READ_TERM),
+                request_id("labelled", step, f"read-{name}"),
+            )
+            if not dsc.hits_of(read):
+                raise Halt(f"{step}: the read of {name} served nothing to label a write with")
         for i, ns in enumerate(targets):
             bot.ok(
                 "knowledge.bulk_add",
@@ -2356,10 +2522,7 @@ def sample_writes(
                     "namespace": ns,
                     "agent": dsc.AGENT,
                     "entries": [
-                        {
-                            "source_uri": f"labelled-rev/{step}/{j}",
-                            "content": f"sample row {j} written after reading the revoked input",
-                        }
+                        {"source_uri": f"labelled-rev/{step}/{j}", "content": SAMPLE_TEXT.format(j)}
                         for j in range(max(1, SAMPLE_WRITES // len(targets)))
                     ],
                 },
@@ -2367,11 +2530,10 @@ def sample_writes(
             )
     finally:
         bot.close()
-    got = run.ch.query(
-        "SELECT label_set_id, reach_removed, count() FROM loom.chunks "
+    rows = run.ch.query(
+        "SELECT namespace, label_set_id, reach_removed, count() FROM loom.chunks "
         "WHERE org = {org:String} AND namespace IN {shadows:Array(String)} "
-        "AND startsWith(source_uri, {p:String}) GROUP BY label_set_id, reach_removed "
-        "ORDER BY count() DESC LIMIT 1",
+        "AND startsWith(source_uri, {p:String}) GROUP BY namespace, label_set_id, reach_removed",
         parameters={
             "org": ds.ORG,
             "shadows": [shadow_of(t) for t in targets],
@@ -2379,9 +2541,38 @@ def sample_writes(
         },
         settings=comment("labelled", step),
     ).result_rows
-    if not got:
-        raise Halt(f"{step}: the bot's writes reached no shadow")
-    return int(got[0][0]), [str(e) for e in got[0][1]]
+    incarnation = incarnations(run, [LAB_REVOKE])[LAB_REVOKE]
+    try:
+        return sample_label(rows, targets, f"{LAB_REVOKE}#{incarnation}:everyone")
+    except Halt as e:
+        raise Halt(f"{step}: {e}") from None
+
+
+def sample_served(run: dsc.ClassRun, token: str, target: str, step: str, n: int | str) -> bool:
+    """Whether a search of `target` under `token` serves one of the sample writes."""
+    reader = Api(run.base_url, token)
+    try:
+        answer = reader.ok(
+            "knowledge.search",
+            dsc.search_body(target, SAMPLE_TEXT.format(0)),
+            request_id("labelled", step, f"reach-{n}"),
+        )
+    finally:
+        reader.close()
+    prefix = f"labelled-rev/{step}/"
+    return any(key.startswith(prefix) for key in dsc.hits_of(answer))
+
+
+def reach_misses(before: bool, after: bool) -> list[str]:
+    """A reader who holds the kept input and not the revoked one is served the sample
+    writes while everyone reads the revoked input, and no longer once the revoke lapses
+    their removal entry."""
+    misses = []
+    if not before:
+        misses.append("a reader without the revoked input was not served the sample writes")
+    if after:
+        misses.append("the sample writes still reach a reader without the revoked input")
+    return misses
 
 
 def method_to_restore(scope: Mapping[str, Any]) -> str:
@@ -2434,13 +2625,13 @@ def revoke_part(
 ) -> None:
     """The grant to everyone behind the `chosen` targets' rows revoked with each of them
     on `method`, beside the mix (its readers under `readers`): reads keep their targets,
-    the holder's statements carry no removal condition, no row moves and no write fails."""
+    the holder's statements carry no removal condition, no row moves, no write fails, and
+    the sample writes leave the reach of a reader without the revoked input."""
     run = leg.run
     step = f"labelled-revoke-{method}"
     api = admin_api(run)
     try:
-        for ns in chosen:
-            dsc.set_method(run, ns, method)
+        dsc.set_methods(run, chosen, method)
         public_ns, _term = new_collection(api, "lab-public")
         if why := grant_miss(grant_public(api, public_ns, request_id("labelled", step, "public"))):
             raise Halt(f"{step}: {why}")
@@ -2448,8 +2639,12 @@ def revoke_part(
             "grants.create",
             {"org": ds.ORG, "namespace": LAB_REVOKE, "subject": "everyone", "role": "viewer"},
         )
-        bot_token = mint_token(f"bench-labelled-{method}", [LAB_REVOKE, *chosen], "writer")
+        bot_token = mint_token(
+            run, f"bench-labelled-{method}", [LAB_REVOKE, LAB_KEPT, *chosen], "writer"
+        )
         label, entries = sample_writes(run, bot_token, chosen, step)
+        outsider = mint_token(run, f"bench-outsider-{method}", [LAB_KEPT, chosen[0]])
+        reached = sample_served(run, outsider, chosen[0], step, "before")
         each = max(1, round(REVOKE_SHARE * run.size.largest / len(chosen)))
         seed_shadows(
             run,
@@ -2464,7 +2659,7 @@ def revoke_part(
         before = chunk_snapshot(run, shadows)
         api.ok("grants.revoke", {"org": ds.ORG, "namespace": LAB_REVOKE, "subject": "everyone"})
         since = time.time() - 5
-        holder = mint_token(f"bench-holder-{method}", [LAB_REVOKE, *chosen])
+        holder = mint_token(run, f"bench-holder-{method}", [LAB_REVOKE, *chosen])
         seconds = float(WINDOW_S)
 
         async def stream() -> RevokeStream:
@@ -2486,14 +2681,18 @@ def revoke_part(
         conditions = condition_count(rows, got.holder)
         counted = filtered_counts(rows, got.holder)
         after = chunk_snapshot(run, shadows)
+        still = sample_served(run, outsider, chosen[0], step, "after")
         leg.check(step, revoke_misses(got, conditions, before, after))
         leg.check(step, filtered_misses(got.sent, counted))
+        leg.check(step, reach_misses(reached, still))
         leg.keep(
             f"revoke.{method}",
             {
                 "targets": len(chosen),
                 "rows_per_target": each,
                 "label_set_id": str(label),
+                "removals": entries,
+                "outsider_served": {"before": reached, "after": still},
                 "holder_searches": len(got.holder),
                 "holder_conditions": conditions,
                 "snapshot_equal": before == after,
@@ -2889,13 +3088,13 @@ def split_residue(
     return residue, sum(1 for d in doc_hits if d in held)
 
 
-def identifier_hits(text: str) -> tuple[int, set[str]]:
-    """(hits, memory ids) of the identifier search's file: the answers `loom call` printed,
-    each pretty-printed and one after another, read as the CLI and the dashboard read
-    them (`loom.erasure.parse_added_text`); a file with no answer holds none."""
+def identifier_hits(path: Path) -> tuple[int, set[str]]:
+    """(hits, memory ids) of the identifier search's file, read as the CLI and the
+    dashboard read it (`loom.erasure.read_added_file`); a missing file, or one with no
+    answer, holds none."""
     try:
-        pages = sdk().parse_added_text(text)
-    except ValueError:
+        pages = sdk().read_added_file(path)
+    except (OSError, ValueError):
         return 0, set()
     memories = {m for p in pages for m in p.get("memories") or []}
     return sum(len(p.get("documents") or []) for p in pages) + len(memories), memories
@@ -3111,6 +3310,15 @@ def plan_withheld(plan: Mapping[str, Any]) -> str:
     return ""
 
 
+def export_cap_refusal(cap: Any) -> str:
+    """Why the pack cannot be judged under the export cap in force: it is not the catalog's
+    default, which the pack's size is judged against."""
+    from server.settings import Settings
+
+    default = Settings.model_fields[EXPORT_CAP_SETTING].default
+    return "" if int(cap) == default else f"{EXPORT_CAP_SETTING} is {cap}, not its default"
+
+
 def gov_withheld(g: Gov) -> str:
     """Why the governance leg cannot run, '' when it can."""
     run = g.run
@@ -3128,9 +3336,8 @@ def gov_withheld(g: Gov) -> str:
         return (
             "the audit chain has sealed windows already, so seeded history would read as tampered"
         )
-    cap = run.setting(EXPORT_CAP_SETTING)
-    if int(cap) != EXPORT_CAP_DEFAULT:
-        return f"{EXPORT_CAP_SETTING} is {cap}, not its default"
+    if why := export_cap_refusal(run.setting(EXPORT_CAP_SETTING)):
+        return why
     rates = planned_rates(g.plan)
     per_s = rates["audit"] * AUDIT_ROW_BYTES + rates["receipts"] * RECEIPT_ROW_BYTES
     need_gb = DISK_SLACK * PACK_DAYS * 86_400 * per_s / 1e9
@@ -3507,7 +3714,7 @@ def seed_person(g: Gov) -> dict[str, Any]:
     outside_decisions = seed_outside_decisions(g, flat)
     edges_due = time.monotonic() + EDGES_DUE_S
     removed_items = [f for f in flat if f"{f[0]}/{f[1]}" in g.shared][:REMOVED_MESSAGES]
-    bot = mint_token("bench-governance-bot", [*names, *derived_ns, ADDED_NS], "writer")
+    bot = mint_token(g.run, "bench-governance-bot", [*names, *derived_ns, ADDED_NS], "writer")
     memories: list[tuple[str, dict[str, Any]]] = []
     links: list[tuple[str, dict[str, Any]]] = []
     docs: list[tuple[str, dict[str, Any]]] = []
@@ -3754,7 +3961,7 @@ def restrict(g: Gov) -> str:
         r = g.api.post("grants.create", body)
         if r.status_code != 200:
             return f"grants.create on {ns} answered {r.status_code}: {r.text[:200]}"
-    person = Api(g.run.base_url, mint_token(RESTRICTOR, g.restricted, "admin", person=True))
+    person = Api(g.run.base_url, mint_token(g.run, RESTRICTOR, g.restricted, "admin", person=True))
     try:
         for ns in g.restricted:
             r = person.post("namespace.register", register_body(ns, classification="restricted"))
@@ -3775,7 +3982,7 @@ def seed_shadow_rows(
         for ns in sorted({flat[item][0] for _t, _b, item in plan}):
             reader.post(
                 "knowledge.search",
-                search_body(ns, "review"),
+                dsc.search_body(ns, "review"),
                 request_id("governance", "shadow-read", ns),
             )
     finally:
@@ -4029,9 +4236,7 @@ def identifier_search(g: Gov) -> dict[str, Any]:
     except subprocess.TimeoutExpired:
         code = -1
     wall = time.time() - t0
-    rows_file = g.tmp / "rows.json"
-    text = rows_file.read_text(encoding="utf-8-sig") if rows_file.exists() else ""
-    hits, found = identifier_hits(text)
+    hits, found = identifier_hits(g.tmp / "rows.json")
     added = [a.split("/", 1)[1] for a in g.added]
     g.leg.check("identifier search", identifier_misses(code, wall, found, added))
     return {"wall_s": round(wall, 1), "hits": hits, "exit": code}
@@ -4575,7 +4780,7 @@ def verify_chain(g: Gov, clock: Callable[[], float] = time.time) -> dict[str, An
             until.isoformat(),
             "--json",
         ],
-        env={**os.environ, **g.run.env},
+        env=server_env(g.run),
         capture_output=True,
         text=True,
         timeout=ERASURE_DEADLINE_S,

@@ -20,12 +20,14 @@ from typing import Any
 
 import httpx
 import pytest
+from loom import cli_erasure_export
 
 from bench import documents_scale_class as dsc
 from bench import documents_scale_governance as gov
 from server.core import replicas, set_ids
 from server.core.label_scope import AdmitContext, entry_parts, set_admitted
 from server.core.set_ids import set_id
+from server.erasure.api.erasure import ErasureExportInput
 from server.erasure.app.speaker_preview import MAX_DECISIONS_LISTED
 from server.erasure.domain.speaker_match import QUOTE_RUN, quote_runs, quoted_runs
 from server.knowledge.api.models_vector_search import (
@@ -40,6 +42,7 @@ from server.memory.store import label_sets_pg
 from server.observability import otel_probes
 from server.operations.arguments import CARRIED_KEYS
 from server.operations.registry import OPERATIONS_BY_NAME
+from server.settings import Settings
 from tests.unit.clock_fake import ManualClock
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -123,7 +126,7 @@ def test_the_bodies_the_legs_build_are_ones_their_ops_take() -> None:
     restrict = _served("namespace.register", gov.register_body("x", classification="restricted"))
     assert restrict["owner_email"] == "" and restrict["classification"] == "restricted"
     for op in ("knowledge.search", "search.query"):
-        _served(op, gov.search_body("acme-notes", "status", audience="public"))
+        _served(op, dsc.search_body("acme-notes", "status", audience="public"))
 
 
 # --- the shape file -----------------------------------------------------------------------
@@ -534,6 +537,95 @@ def test_a_grant_not_applied_fails_the_trial_before_the_zone_stops(
     assert created and created[0]["namespace"].startswith("col-")
 
 
+def test_a_token_refused_before_its_revocation_ends_the_trial_unproven(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    acted: list[Any] = []
+    revoked: list[Any] = []
+
+    class Refused(_FakeApi):
+        def post(self, op: str, body: dict[str, Any], rid: str = "") -> Any:
+            self.sent.append((op, _served(op, body)))
+            return type("R", (), {"status_code": 401})()
+
+    monkeypatch.setattr(gov, "admin_api", lambda run, url="": _FakeApi())
+    monkeypatch.setattr(gov, "Api", Refused)
+    monkeypatch.setattr(gov, "mint_token", lambda *a, **k: "tok")
+    monkeypatch.setattr(gov, "revoke", lambda *a: revoked.append(a))
+    monkeypatch.setattr(gov, "act", lambda *a: acted.append(a))
+    run = type("Run", (), {"base_url": "https://loom.example.com"})()
+    leg = gov.Leg("failover", run)  # type: ignore[arg-type]
+    trial = gov.zone_trial(leg, gov.parse_shape(_shape("three_zone")), 0)
+    assert trial["miss"] == "the token answered 401 before its revocation"
+    assert revoked == [] and acted == []
+    assert gov.token_read_miss(200) == ""
+
+
+def test_tokens_are_minted_under_the_runs_settings_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, Any] = {}
+
+    def check_output(argv: list[str], **kw: Any) -> str:
+        seen.update(kw, argv=argv)
+        return "a notice\ntok.en.sig\n"
+
+    monkeypatch.setattr(gov.subprocess, "check_output", check_output)
+    run = type("Run", (), {"env": {"LOOM_CH_HOST": "ch.example.com"}})()
+    assert gov.mint_token(run, "bench-x", ["a", "b"], "writer") == "tok.en.sig"  # type: ignore[arg-type]
+    assert seen["env"]["LOOM_CH_HOST"] == "ch.example.com"
+    assert seen["env"]["LOOM_ENV_FILE"] == ""
+    assert seen["argv"][seen["argv"].index("--namespaces") + 1] == "a,b"
+
+
+def test_a_search_answers_hits_are_read_from_each_section() -> None:
+    answer = {
+        "memory": {"results": [{"memory_id": "m1"}]},
+        "knowledge": {"results": [{"source_uri": "d1"}]},
+        "tracker": None,
+    }
+    assert gov.section_hits(answer) == [{"memory_id": "m1"}, {"source_uri": "d1"}]
+    assert gov.section_hits({"results": [{"source_uri": "d1"}]}) == []
+
+
+class _MixRun:
+    """A class run whose load mix only runs its part, its spend read from `spent`."""
+
+    charge = dsc.ClassRun.charge
+
+    def __init__(self, spent: list[float]) -> None:
+        self.spend = dsc.Spend(10.0, 0.0, 0.0)
+        self.ch, self.spent = None, iter(spent)
+        self.load, self.mirrored = object(), ""
+
+    def keep(self, *_a: Any) -> None:
+        pass
+
+
+def test_each_mix_window_is_planned_on_the_cap_the_leg_left(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    caps: list[float] = []
+
+    async def run_mix(_load: Any, plan: Any, _mirrored: Any, extra: Any) -> Any:
+        caps.append(plan.spend_cap_usd)
+        return {}, await extra()
+
+    async def part() -> None:
+        return None
+
+    run = _MixRun([1.0, 3.0, 3.0, 6.0, 10.0])
+    monkeypatch.setattr(gov.dsl, "run_mix", run_mix)
+    monkeypatch.setattr(gov.dsl, "spent_since", lambda _ch, _t: next(run.spent))
+    gov.beside_mix(run, "w1", 60.0, part)  # type: ignore[arg-type]
+    gov.beside_mix(run, "w2", 60.0, part)  # type: ignore[arg-type]
+    # The second window has what the first and the work between them left.
+    assert caps == [9.0, 7.0]
+    with pytest.raises(dsc.SpendCapReached):
+        gov.beside_mix(run, "w3", 60.0, part)  # type: ignore[arg-type]
+    assert len(caps) == 2
+
+
 def test_a_server_without_grant_previews_withholds_the_zone_loss_trials_alone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -642,16 +734,16 @@ def test_the_calls_beside_a_revoke_name_their_namespace_and_token() -> None:
 
 
 def test_required_receipts_answer_as_each_shape_must() -> None:
-    hit = {"results": [{"source_uri": "a"}]}
+    # A search answers its hits in sections, as `search.query` and `loom_search` do.
+    hit = {"memory": {"results": []}, "knowledge": {"results": [{"source_uri": "a"}]}}
     refused = {"error": {"code": "read_receipts_unavailable"}}
     assert gov.receipts_miss("three_zone", 200, hit) == ""
     assert gov.receipts_miss("shared", 200, {"citations": [1]}) == ""
     assert gov.receipts_miss("three_zone", 503, refused) != ""
-    assert gov.receipts_miss("shared", 200, {}) != ""
+    assert gov.receipts_miss("shared", 200, {"knowledge": {"results": []}}) != ""
     assert gov.receipts_miss("two_replica", 503, refused) == ""
     assert gov.receipts_miss("two_replica", 200, hit) != ""
-    leaked = {**refused, "results": [{"source_uri": "a"}]}
-    assert gov.receipts_miss("two_replica", 503, leaked) != ""
+    assert gov.receipts_miss("two_replica", 503, {**refused, **hit}) != ""
 
 
 def test_a_restrictive_change_refused_for_too_few_replicas_is_a_miss() -> None:
@@ -972,12 +1064,152 @@ def test_the_run_read_cost_misses_past_its_added_p95() -> None:
     assert gov.paired_miss(gov.Paired()) != ""
 
 
-def test_the_status_and_the_report_must_list_the_derived_scope() -> None:
-    listed = {"classes": [{"scopes": [{"scope": "derived", "parts": 3, "memory_bytes": 10}]}]}
-    assert gov.derived_scope_listed(listed)
-    assert not gov.derived_scope_listed({"classes": [{"scopes": [{"scope": "", "parts": 3}]}]})
+def test_the_status_must_list_the_derived_scope_with_its_rows() -> None:
+    # An admin's status counts the shadow's rows, and reads no parts or loaded bytes of it.
+    shadow = {"scope": "derived", "configured": "codes_first", "serving": "codes_first"}
+    derived = _status(**shadow, rows=1_000)
+    scope = derived["classes"][0]["scopes"][0]
+    assert scope["parts"] is None and scope["memory_bytes"] is None
+    assert gov.derived_scope(derived) == scope
+    assert gov.derived_scope(_status(**shadow)) is None  # a viewer's, its rows unread
+    assert gov.derived_scope(_status(rows=9_000)) is None
     entries = [{"namespace": "a", "scope": "derived"}, {"namespace": "b", "scope": ""}]
     assert gov.report_lists(entries, ["a", "b"]) == ["b"]
+
+
+def test_a_shadow_is_due_in_the_report_by_the_threshold_of_the_scan_it_serves() -> None:
+    thresholds = {"codes": 2_000_000.0, "exact": 200_000.0}
+    coded = {"rows": 220_000, "serving": "codes_first"}
+    assert gov.report_due(coded, thresholds, 0.11)
+    assert not gov.report_due({**coded, "rows": 219_999}, thresholds, 0.11)
+    assert gov.report_due({"rows": 22_000, "serving": "exact"}, thresholds, 0.11)
+
+
+def test_the_lowest_shares_are_ones_the_settings_take_at_every_step() -> None:
+    clear, report = gov.lowest_shares()
+    for name, value in ((gov.CLEAR_SHARE_SETTING, clear), (gov.REPORT_SHARE_SETTING, report)):
+        low, high = dsc.bounds_of(name)
+        assert low <= value <= high
+    start = Settings(_env_file=None)  # type: ignore[call-arg]
+    was = (start.vector_method_clear_share, start.vector_method_report_share)
+    # Set clear then report, and put back report then clear: each step validates.
+    for c, r in ((clear, was[1]), (clear, report), (clear, was[1]), was):
+        Settings(  # type: ignore[call-arg]
+            _env_file=None, vector_method_clear_share=c, vector_method_report_share=r
+        )
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, vector_method_report_share=0.01)  # type: ignore[call-arg]
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, vector_method_report_share=report)  # type: ignore[call-arg]
+
+
+def test_the_report_is_read_after_a_watch_pass_that_began_with_the_change() -> None:
+    assert not gov.judged_again(["t0", "t0", "t1"])
+    assert gov.judged_again(["t0", "t1", "t1", "t2"])
+    # No pass before the change: the first to end may have begun before it.
+    assert not gov.judged_again([None, "t1"])
+    assert gov.judged_again([None, "t1", "t2"])
+
+
+class _ReportApi:
+    """The vector report, its `last_pass_at` read in turn from `passes`, listing
+    `listed` derived scopes."""
+
+    def __init__(self, passes: list[str | None], listed: list[str]) -> None:
+        self.passes, self.listed, self.read = iter(passes), listed, 0
+
+    def ok(self, op: str, body: dict[str, Any], rid: str = "") -> dict[str, Any]:
+        assert op == "knowledge.vector_search_report" and _served(op, body, whole=False)
+        self.read += 1
+        entries = [{"namespace": ns, "scope": "derived"} for ns in self.listed]
+        return {"entries": entries, "last_pass_at": next(self.passes, "t9")}
+
+
+class _SettingsRun:
+    """A class run whose settings ops answer 200 and are kept in `sent`."""
+
+    def __init__(self) -> None:
+        self.sent: list[dict[str, Any]] = []
+        self.settings = {
+            gov.CLEAR_SHARE_SETTING: {"value": 0.5, "source": "default"},
+            gov.REPORT_SHARE_SETTING: {"value": 0.8, "source": "default"},
+            "vector_method_threshold_documents": {"value": 2_000_000, "source": "default"},
+            "vector_method_threshold_exact_documents": {"value": 200_000, "source": "default"},
+            "runtime_overrides_refresh_seconds": {"value": 0, "source": "default"},
+        }
+        self.unrestored: dict[str, Any] = {}
+        self.result: dict[str, Any] = {}
+        self.out = ""
+
+    def route(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/admin/workers.status":
+            return httpx.Response(200, json={"workers": {}})
+        self.sent.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    def http(self) -> httpx.Client:
+        return httpx.Client(base_url="http://bench", transport=httpx.MockTransport(self.route))
+
+    def setting(self, name: str) -> Any:
+        return self.settings[name]["value"]
+
+    def keep(self, *_a: Any) -> None:
+        pass
+
+
+def test_the_report_lists_every_due_shadow_once_the_shares_are_lowered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = ManualClock(t=1_000.0)
+    monkeypatch.setattr(gov.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(gov.time, "sleep", clock.sleep)
+    run = _SettingsRun()
+    leg = gov.Leg("labelled", run)  # type: ignore[arg-type]
+    scopes = {
+        "a": {"rows": 300_000, "serving": "codes_first"},
+        "b": {"rows": 1_000, "serving": "codes_first"},
+        "c": {"rows": 30_000, "serving": "exact"},
+    }
+    api = _ReportApi(["t0", "t0", "t1", "t2"], ["a"])
+    got = gov.report_check(leg, "labelled-10", api, scopes)  # type: ignore[arg-type]
+    clear, report = gov.lowest_shares()
+    assert got == {"report_share": report, "report_due": 2, "report_unlisted": 1}
+    assert leg.misses == ["labelled-10: the vector report lists no derived scope for 1 targets"]
+    # The clear share goes down first and back last; the report waited for the watch.
+    assert [(b["name"], b.get("value", "cleared")) for b in run.sent] == [
+        (gov.CLEAR_SHARE_SETTING, clear),
+        (gov.REPORT_SHARE_SETTING, report),
+        (gov.REPORT_SHARE_SETTING, "cleared"),
+        (gov.CLEAR_SHARE_SETTING, "cleared"),
+    ]
+    assert clock.sleeps.count(gov.STATUS_POLL_S) == 3
+
+
+def test_a_watch_that_judges_nothing_again_misses_and_puts_the_shares_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = ManualClock(t=1_000.0)
+    monkeypatch.setattr(gov.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(gov.time, "sleep", clock.sleep)
+    run = _SettingsRun()
+    leg = gov.Leg("labelled", run)  # type: ignore[arg-type]
+    api = _ReportApi(["t0"] * 100, [])
+    scopes = {"a": {"rows": 300_000, "serving": "codes_first"}}
+    got = gov.report_check(leg, "labelled-10", api, scopes)  # type: ignore[arg-type]
+    assert got["report_unlisted"] is None
+    assert leg.misses[0].startswith("labelled-10: the threshold watch judged no scope again")
+    assert len(run.sent) == 4
+
+
+def test_a_sample_no_shadow_of_which_is_due_proves_nothing() -> None:
+    run = _SettingsRun()
+    leg = gov.Leg("labelled", run)  # type: ignore[arg-type]
+    scopes = {"b": {"rows": 1_000, "serving": "codes_first"}}
+    got = gov.report_check(leg, "labelled-10", _ReportApi([], []), scopes)  # type: ignore[arg-type]
+    assert got["report_due"] == 0 and run.sent == [] and leg.misses == []
+    assert leg.parts_withheld == [
+        f"labelled-10: no sampled shadow reaches the report share {gov.lowest_shares()[1]}"
+    ]
 
 
 def test_the_condition_count_keeps_to_the_given_request_ids() -> None:
@@ -1030,6 +1262,106 @@ def test_a_revoke_that_moves_a_row_or_fails_a_write_misses() -> None:
     assert "the shadows' rows changed under the revoke" in misses
     assert "1 of 10 writes failed" in misses
     assert gov.revoke_misses(gov.RevokeStream(public_ms=[100.0]), 0, (5, 1), (5, 1)) == []
+
+
+REMOVAL = "lab-rev#2:everyone"
+
+
+def test_the_sample_writes_must_carry_the_revoked_inputs_entry_in_every_shadow() -> None:
+    rows = [("t1~derived", 7, [REMOVAL], 1), ("t2~derived", 7, [REMOVAL], 1)]
+    assert gov.sample_label(rows, ["t1", "t2"], REMOVAL) == (7, [REMOVAL])
+    with pytest.raises(gov.Halt, match="no sample write reached the shadow of 1 targets"):
+        gov.sample_label(rows[:1], ["t1", "t2"], REMOVAL)
+    with pytest.raises(gov.Halt, match="under 2 labels"):
+        gov.sample_label([*rows[:1], ("t2~derived", 8, [REMOVAL], 1)], ["t1", "t2"], REMOVAL)
+    # Read before the grant to everyone held: the input stays an entry, with no removal.
+    with pytest.raises(gov.Halt, match=f"carry no {REMOVAL} entry"):
+        gov.sample_label([("t1~derived", 9, [], 1)], ["t1"], REMOVAL)
+
+
+class _SampleApi(_FakeApi):
+    """A bot whose searches serve one hit of `served` namespaces."""
+
+    served: frozenset[str] = frozenset({gov.LAB_REVOKE, gov.LAB_KEPT})
+
+    def ok(self, op: str, body: dict[str, Any], rid: str = "") -> dict[str, Any]:
+        self.sent.append((op, _served(op, body)))
+        if op != "knowledge.search" or body["namespace"] not in self.served:
+            return {}
+        return {"results": [{"source_uri": gov.LAB_READ_URI, "chunk_idx": 0, "distance": 0.1}]}
+
+
+class _LabelCh(_Ch):
+    """A ClickHouse client that answers the incarnation read apart from the label read."""
+
+    def query(self, sql: str, **kw: Any) -> Any:
+        if "namespace_incarnations" in sql:
+            self.queried.append((sql, kw))
+            return type("Result", (), {"result_rows": [(gov.LAB_REVOKE, 2)]})()
+        return super().query(sql, **kw)
+
+
+def test_the_sample_writer_reads_both_inputs_then_writes_to_each_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    apis: list[_FakeApi] = []
+    monkeypatch.setattr(gov, "Api", lambda *_a: apis.append(_SampleApi()) or apis[-1])
+    ch = _LabelCh([("t1~derived", 7, [REMOVAL], 1), ("t2~derived", 7, [REMOVAL], 1)])
+    run = type("Run", (), {"base_url": "https://loom.example.com", "ch": ch})()
+    got = gov.sample_writes(run, "tok", ["t1", "t2"], "labelled-revoke-hnsw")  # type: ignore[arg-type]
+    assert got == (7, [REMOVAL])
+    sent = apis[0].sent
+    reads = [b for op, b in sent if op == "knowledge.search"]
+    assert [b["namespace"] for b in reads] == [gov.LAB_REVOKE, gov.LAB_KEPT]
+    assert {b["namespace_scope"] for b in reads} == {"this"}  # what it reads is one namespace
+    assert [b["namespace"] for op, b in sent if op == "knowledge.bulk_add"] == ["t1", "t2"]
+    _sql, kw = ch.queried[0]
+    assert kw["parameters"]["shadows"] == ["t1~derived", "t2~derived"]
+
+
+def test_a_sample_read_that_serves_nothing_labels_no_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Unread(_SampleApi):
+        served = frozenset({gov.LAB_KEPT})
+
+    monkeypatch.setattr(gov, "Api", Unread)
+    run = type("Run", (), {"base_url": "https://loom.example.com", "ch": _LabelCh()})()
+    with pytest.raises(gov.Halt, match=f"the read of {gov.LAB_REVOKE} served nothing"):
+        gov.sample_writes(run, "tok", ["t1"], "labelled-revoke-hnsw")  # type: ignore[arg-type]
+
+
+def test_the_sample_writes_must_leave_an_outsiders_reach_with_the_revoke() -> None:
+    assert gov.reach_misses(True, False) == []
+    assert gov.reach_misses(False, False) == [
+        "a reader without the revoked input was not served the sample writes"
+    ]
+    assert gov.reach_misses(True, True) == [
+        "the sample writes still reach a reader without the revoked input"
+    ]
+
+
+def test_the_outsiders_search_counts_only_this_steps_sample_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hit = {"chunk_idx": 0, "distance": 0.0}
+    answers = iter(
+        [
+            {"results": [{**hit, "source_uri": "labelled-rev/labelled-revoke-ivf/0"}]},
+            {"results": [{**hit, "source_uri": "labelled-rev/other-step/0"}]},
+        ]
+    )
+
+    class Reader(_FakeApi):
+        def ok(self, op: str, body: dict[str, Any], rid: str = "") -> dict[str, Any]:
+            assert body["query"] == gov.SAMPLE_TEXT.format(0)
+            return next(answers)
+
+    monkeypatch.setattr(gov, "Api", Reader)
+    run = type("Run", (), {"base_url": "https://loom.example.com"})()
+    step = "labelled-revoke-ivf"
+    assert gov.sample_served(run, "tok", "t1", step, "before")  # type: ignore[arg-type]
+    assert not gov.sample_served(run, "tok", "t1", step, "after")  # type: ignore[arg-type]
 
 
 # --- the governance leg -------------------------------------------------------------------
@@ -1524,7 +1856,7 @@ def test_the_restricted_namespaces_are_closed_by_a_person_granted_admin(
     grants = [b for op, b in g.api.sent if op == "grants.create"]
     assert [b["namespace"] for b in grants] == g.restricted
     assert {(b["subject"], b["role"]) for b in grants} == {(gov.RESTRICTOR, "admin")}
-    assert minted == [(gov.RESTRICTOR, g.restricted, "admin", {"person": True})]
+    assert minted == [(run, gov.RESTRICTOR, g.restricted, "admin", {"person": True})]
     closed = [b for op, b in people[0].sent if op == "namespace.register"]
     assert [b["namespace"] for b in closed] == g.restricted
     assert {b["classification"] for b in closed} == {"restricted"}
@@ -1573,14 +1905,19 @@ def test_the_identifier_search_must_answer_everywhere_in_time_and_find_every_add
     ]
 
 
-def test_the_identifier_search_file_is_read_as_loom_call_prints_it() -> None:
+def test_the_identifier_search_file_is_read_as_loom_call_prints_it(tmp_path: Path) -> None:
     grep = {"lines": [{"namespace": "a", "source_uri": "d1", "line": "robin.vale@example.com"}]}
     listed = {"entries": [{"memory_id": "m1"}, {"memory_id": "m2"}], "truncated": False}
     again = {"entries": [{"memory_id": "m2"}], "truncated": False}
-    text = "".join(json.dumps(a, indent=2) + "\n" for a in (grep, listed, again))
-    assert gov.identifier_hits(text) == (3, {"m1", "m2"})
-    assert gov.identifier_hits("") == (0, set())
-    assert gov.identifier_hits("not json") == (0, set())
+    rows = tmp_path / "rows.json"
+    # A leading byte order mark is dropped, as the dashboard's read drops it.
+    rows.write_text(
+        "\ufeff" + "".join(json.dumps(a, indent=2) + "\n" for a in (grep, listed, again))
+    )
+    assert gov.identifier_hits(rows) == (3, {"m1", "m2"})
+    assert gov.identifier_hits(tmp_path / "missing.json") == (0, set())
+    rows.write_text("not json")
+    assert gov.identifier_hits(rows) == (0, set())
 
 
 def test_the_second_erasure_is_followed_by_the_id_the_cli_printed() -> None:
@@ -1697,7 +2034,19 @@ def test_the_constants_follow_the_server() -> None:
         f"SELECT {otel_probes.AUDIT_CHECKPOINT_LAG_SQL}, {otel_probes.AUDIT_VERIFY_OPEN_SINCE_SQL}"
     )
     assert gov.RECOVERY_S == 300 and gov.JOURNAL_LAND_S == 60 and gov.TRIALS == 3
-    assert gov.SECTION_LIMIT == 10_000
+    # The user export sends no section limit, so it pages at the server's default, which
+    # the CLI's default follows too.
+    assert gov.SECTION_LIMIT == ErasureExportInput.model_fields["section_limit"].default
+    assert gov.SECTION_LIMIT == cli_erasure_export.SECTION_LIMIT
+    assert gov.SEARCH_RESULTS == OPERATIONS_BY_NAME["search.query"].reply_shape.paths  # type: ignore[union-attr]
+
+
+def test_the_pack_is_judged_only_under_the_catalogs_export_cap() -> None:
+    default = Settings.model_fields[gov.EXPORT_CAP_SETTING].default
+    assert gov.export_cap_refusal(default) == ""
+    assert gov.export_cap_refusal(default + 1) == (
+        f"{gov.EXPORT_CAP_SETTING} is {default + 1}, not its default"
+    )
 
 
 # --- the class run ------------------------------------------------------------------------

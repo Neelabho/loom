@@ -1662,45 +1662,66 @@ def resolved(answer: Mapping[str, Any], method: str) -> str:
 def set_method(
     run: ClassRun, namespace: str, method: str, cls: VectorClass = "documents"
 ) -> dict[str, Any]:
-    """Set the method of the class's scope of the namespace (`SCOPES`), a graph or
-    clusters after their dry run, and wait until the scope serves it in phase `ready`:
-    the scope's status. A move off a graph or clusters keeps them serving until the
+    """`set_methods` of one namespace: its scope's status once it serves `method`."""
+    return set_methods(run, [namespace], method, cls)[namespace]
+
+
+def set_methods(
+    run: ClassRun, namespaces: Sequence[str], method: str, cls: VectorClass = "documents"
+) -> dict[str, dict[str, Any]]:
+    """Set the method of the class's scope (`SCOPES`) of each namespace, a graph or
+    clusters after their dry run, and wait until every scope serves it in phase `ready`:
+    each scope's status, by namespace. Every set is sent before the first wait, so their
+    builds queue together. A move off a graph or clusters keeps them serving until the
     index build's check of the move passes, so a scan is waited for too. NotBuilt when
-    the server refuses the set or its status, the move fails, or no worker builds it. A
-    dry run is refused as the set would be, by an answer other than 200: the scan is
-    never refused, so it takes none."""
-    scope = {
-        "org": ds.ORG,
-        "namespace": namespace,
-        "vector_class": cls,
-        "scope": SCOPES.get(cls, ""),
-    }
+    the server refuses a set or a status, a move fails, no worker builds it, or no scope
+    turns ready for `run.index_wait_s`. A dry run is refused as the set would be, by an
+    answer other than 200: the scan is never refused, so it takes none."""
+    serving: dict[str, str] = {}
     with run.http() as http:
-        if method != SCAN:
-            dry = http.post(
-                "/v1/knowledge.vector_search_set", json={**scope, "method": method, "dry_run": True}
-            )
-            if dry.status_code != 200:
-                raise NotBuilt(f"{method} on {namespace}: {_server_says(dry)}")
-        r = http.post("/v1/knowledge.vector_search_set", json={**scope, "method": method})
-    if r.status_code != 200:
-        raise NotBuilt(f"{method} on {namespace} answered {r.status_code}: {_server_says(r)}")
-    serving = resolved(r.json(), method)
-    waited = 0.0
+        for namespace in namespaces:
+            scope = {
+                "org": ds.ORG,
+                "namespace": namespace,
+                "vector_class": cls,
+                "scope": SCOPES.get(cls, ""),
+            }
+            if method != SCAN:
+                dry = http.post(
+                    "/v1/knowledge.vector_search_set",
+                    json={**scope, "method": method, "dry_run": True},
+                )
+                if dry.status_code != 200:
+                    raise NotBuilt(f"{method} on {namespace}: {_server_says(dry)}")
+            r = http.post("/v1/knowledge.vector_search_set", json={**scope, "method": method})
+            if r.status_code != 200:
+                raise NotBuilt(
+                    f"{method} on {namespace} answered {r.status_code}: {_server_says(r)}"
+                )
+            serving[namespace] = resolved(r.json(), method)
+    ready: dict[str, dict[str, Any]] = {}
+    waited = stalled = 0.0
     while True:
-        status = method_status(run, namespace, cls)
-        phase = status.get("phase")
-        if status.get("serving") == serving and phase == "ready":
-            return status
-        if waited >= run.index_wait_s or phase == "failed":
-            raise NotBuilt(
-                f"{namespace}'s {serving} did not serve within {waited:,.0f} s (serving "
-                f"{status.get('serving')}, phase {phase}, reason {status.get('reason') or '-'})"
-            )
+        for namespace in [n for n in serving if n not in ready]:
+            status = method_status(run, namespace, cls)
+            phase = status.get("phase")
+            if status.get("serving") == serving[namespace] and phase == "ready":
+                ready[namespace], stalled = status, 0.0
+            elif stalled >= run.index_wait_s or phase == "failed":
+                raise NotBuilt(
+                    f"{namespace}'s {serving[namespace]} did not serve within {stalled:,.0f} s "
+                    f"(serving {status.get('serving')}, phase {phase}, reason "
+                    f"{status.get('reason') or '-'})"
+                )
+        pending = [n for n in serving if n not in ready]
+        if not pending:
+            return ready
         if idle := worker_idle(run, BUILDERS[cls], grace_s=BUILDER_FIRST_PASS_S - waited):
-            raise NotBuilt(f"{namespace}'s {serving} is not built: {idle}")
+            more = f" and {len(pending) - 1} more" if len(pending) > 1 else ""
+            raise NotBuilt(f"{pending[0]}'s {serving[pending[0]]}{more} is not built: {idle}")
         time.sleep(POLL_S)
         waited += POLL_S
+        stalled += POLL_S
 
 
 # --- the legs -----------------------------------------------------------------------------

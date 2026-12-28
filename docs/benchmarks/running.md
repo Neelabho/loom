@@ -2082,19 +2082,26 @@ leg once against a deployment of each.
 `labelled` writes the bench org's derived shadows straight into ClickHouse, copies of
 each target's own rows at 10% and then 50% of target and shadow, and their label sets
 where the server reads them (Postgres under its memory authority, which `/v1/health`
-names), so it needs the label sets table and free disk for 1.2 times the corpus. It then
-grants everyone on an input namespace, has a bot write behind the grant, revokes it with
-the 100 largest targets on a graph and again on the compressed scan, and puts each
-target's documents method back as it found it, while searches for the public audience
-read a fresh collection granted to `public`, and reads `system.query_log` for the
-holder's statements on every replica of the Loom cluster (the connected server alone
-when there is none).
+names), so it needs the label sets table and free disk for 1.2 times the corpus. To read
+the vector report it sets `vector_method_clear_share` and then `vector_method_report_share`
+to the lowest values the settings take, waits for two passes of the threshold watch, and
+expects every sampled shadow whose rows reach that report share to be listed. It then
+grants everyone on an input namespace, has a bot read a document there and one in a label
+input and write to each target, and checks that every write is stored in its target's
+shadow carrying the input's removal entry. It revokes the grant with the 100 largest
+targets on a graph and again on the compressed scan, and puts each target's documents
+method back as it found it, while searches for the public audience read a fresh
+collection granted to `public`. It reads `system.query_log` for the holder's statements
+on every replica of the Loom cluster (the connected server alone when there is none),
+and checks that a reader who holds the label input but not the revoked one is served the
+bot's writes before the revoke and not after it.
 Beside each part the mix's bot, answer app and peak readers read under tokens minted
 again for their own subjects, each holding a fixed random half of the label inputs, so a
 shadow's label sets admit part of what each reads. The run's paired reads go under a
 writer bot minted on `a`, against the load test's read-only bot outside the run. The
 leg needs `knowledge.vector_search_report` and the grant preview fields. The tokens
-come from `mint-token`, so the run's environment holds the deployment's signing key.
+come from `mint-token` under the `--env` file and the process's `LOOM_` variables alone,
+so they hold the deployment's signing key.
 
 `governance` needs `--plan-rates`, an earlier class report (or a file holding
 `{"rates": {"audit": <rows/s>, "receipts": <rows/s>}}`) whose audit and receipt rates
@@ -2123,7 +2130,8 @@ count the derived rows in `derived_outside_scope` and the decisions with an edge
 40,000 embedded derived-row writes (the extractor's decisions among them) and 20,000
 links, about 8 million embedding tokens at about 200 tokens a row, besides the
 extractor's model calls over the seeded meetings; the report holds the spend against
-`--spend-cap-usd`. Every row it writes is in the bench org, and every setting a leg
+`--spend-cap-usd`, read before and after each mix window of every leg, so a leg stops
+at the cap, its seeding counted. Every row it writes is in the bench org, and every setting a leg
 changes is set back with `expected` when the leg ends, so a crashed run leaves at most
 one stale override, which the next run's `expected` refuses.
 
