@@ -30,6 +30,7 @@ import time
 from collections.abc import AsyncIterator, Iterator, Mapping
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -50,6 +51,7 @@ from server.knowledge.domain.kinds.base import SINGLE_PRESENTER_OFFER
 from server.knowledge.store import presenters as store
 from server.settings import settings
 from server.workers import pass_context
+from tests.unit.clickhouse_local import CLICKHOUSE, KeptCH, ddl
 
 ORG = "acme"
 SID = "5d1b7c1e-8f0a-4d63-9a51-0d1f2b3c4d5e"
@@ -202,9 +204,13 @@ def _complete(person: str, pass_id: str, ago: timedelta, **kw: Any) -> store.Pre
 @pytest.fixture
 def world(monkeypatch: pytest.MonkeyPatch) -> World:
     w = World()
-    monkeypatch.setattr(settings, "knowledge_source_acl_stale_seconds", 3600)
-    monkeypatch.setattr(settings, "knowledge_source_sync_interval_seconds", 900)
-    monkeypatch.setattr(listing, "adapter_for", lambda src: w.kind)
+    _edges(w, monkeypatch)
+    _tables(w, monkeypatch)
+    return w
+
+
+def _tables(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The presenter, listing and set tables, in memory."""
 
     async def _source_rows(org: str, source_id: str, **_: Any) -> list[store.PresenterRow]:
         w.reads += 1
@@ -305,6 +311,25 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
             w.events.append(("set", set_id))
             w.sets[set_id] = tuple(sorted(members))
 
+    monkeypatch.setattr(store, "source_rows", _source_rows)
+    monkeypatch.setattr(store, "write", _write)
+    monkeypatch.setattr(store, "write_listing", _write_listing)
+    monkeypatch.setattr(store, "current_addresses", _current)
+    monkeypatch.setattr(store, "dropped_addresses", _dropped)
+    monkeypatch.setattr(store, "delete_superseded", _delete_superseded)
+    monkeypatch.setattr(store, "tally", _tally)
+    monkeypatch.setattr(store, "known_sets", _known)
+    monkeypatch.setattr(store, "write_sets", _write_sets)
+
+
+def _edges(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Everything the pass reaches but its own tables: the kind fake, the copies and
+    their lists, the standings, the accounts and the draw scope."""
+    monkeypatch.setattr(settings, "knowledge_source_acl_stale_seconds", 3600)
+    monkeypatch.setattr(settings, "knowledge_source_sync_interval_seconds", 900)
+    monkeypatch.setattr(settings, "knowledge_source_sync_max_pass_seconds", 600)
+    monkeypatch.setattr(listing, "adapter_for", lambda src: w.kind)
+
     async def _copies(src: Any, turn: sync.TurnResult, **_: Any) -> dict[str, dict[str, str]]:
         turn.copies = list(w.copies)
         return {c["file_id"]: c for c in w.copies}
@@ -342,6 +367,10 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
         *_: Any,
         **__: Any,
     ) -> bool:
+        # As the sync's own: no fetch once the pass's bound is spent, each one taking one.
+        if sync._fetches_stopped(run, turn):
+            return False
+        run.left -= 1
         return await fetch_and_write() != "stop"
 
     async def _write_native(src: Any, doc: NativeDocument, **_: Any) -> str:
@@ -362,15 +391,6 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
         finally:
             _DRAWING.reset(token)
 
-    monkeypatch.setattr(store, "source_rows", _source_rows)
-    monkeypatch.setattr(store, "write", _write)
-    monkeypatch.setattr(store, "write_listing", _write_listing)
-    monkeypatch.setattr(store, "current_addresses", _current)
-    monkeypatch.setattr(store, "dropped_addresses", _dropped)
-    monkeypatch.setattr(store, "delete_superseded", _delete_superseded)
-    monkeypatch.setattr(store, "tally", _tally)
-    monkeypatch.setattr(store, "known_sets", _known)
-    monkeypatch.setattr(store, "write_sets", _write_sets)
     monkeypatch.setattr(sync, "stored_copies_with_room", _copies)
     monkeypatch.setattr(sync, "require_current", _require_current)
     monkeypatch.setattr(sync, "sync_item", _sync_item)
@@ -381,14 +401,14 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(mirror_turn, "refresh_lists", _refresh)
     monkeypatch.setattr(native_write, "write_native", _write_native)
     monkeypatch.setattr(upstream_draw, "scope", _scope)
-    return w
 
 
-def _pass(w: World) -> sync.TurnResult:
+def _pass(w: World, *, left: int = 1000, run: sync.Pass | None = None) -> sync.TurnResult:
+    """One pass over `w`, with `left` of the pass's document bound."""
     result = sync.TurnResult()
     result.full = True
     started = time.monotonic()
-    run = sync.Pass(budget=PassBudget(started, started + 600), left=1000)
+    run = run or sync.Pass(budget=PassBudget(started, started + 600), left=left)
     asyncio.run(listing.run_pass(WIKI, run, result))
     return result
 
@@ -529,6 +549,92 @@ def test_a_changed_revision_whose_fetch_is_given_up_keeps_no_presenter_who_lost_
     assert result.reasons == {"too_large": 2}
 
 
+def _uri(n: int) -> str:
+    return domain.mirror_uri(_page(n), SID)
+
+
+def test_every_list_is_written_before_any_fetch_and_whatever_the_bound_refuses(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pass's document bound holds one fetch of two: the sets are interned a step at
+    a time and every stored copy is brought to its list before that fetch, one whose item
+    only an opted-out presenter lists, or nobody does, to unread. The counts are written
+    all the same, and nothing is retired, since not every fetch ran."""
+    monkeypatch.setattr(listing, "SETS_PER_STEP", 1)
+    world.rows = {
+        A: _complete(A, "old-a", timedelta(hours=1), single_presenter_opt_in=True),
+        B: _complete(B, "old-b", timedelta(hours=1)),
+        C: _complete(C, "old-c", timedelta(hours=1)),
+    }
+    later = EDITED + timedelta(days=1)
+    world.kind.opens = {
+        A: [ListedItem(_page(1), later), ListedItem(_page(2), EDITED)],
+        B: [ListedItem(_page(1), later), ListedItem(_page(5), EDITED)],
+        C: [ListedItem(_page(3), EDITED), ListedItem(_page(5), EDITED)],
+    }
+    world.copies = [
+        _copy(1, presenters=(A, B)),  # a new revision: fetched first
+        _copy(2, presenters=(A, B)),  # now A's alone, who opted in
+        _copy(3, presenters=(B, C)),  # now C's alone, who did not: held back
+        _copy(4, presenters=(A,)),  # nobody lists it
+    ]
+    result = _pass(world, left=1)
+    assert [e[0] for e in world.events] == ["set"] * 3 + ["list"] * 4 + ["copy"]
+    assert dict(e[1] for e in world.events if e[0] == "list") == {
+        _uri(1): _set_of(A, B),
+        _uri(2): _set_of(A),
+        _uri(3): access_list.UNREAD,
+        _uri(4): access_list.UNREAD,
+    }
+    # Page 5, new, waits for a later pass: the bound refused its fetch.
+    fetched = [address for _, what, address in world.kind.calls if what == "fetch"]
+    assert fetched == [_page(1)] and result.cut
+    assert world.retired_with == []
+    counted = {p: (world.rows[p].readable_count, world.rows[p].held_back_count) for p in (A, B, C)}
+    assert counted == {A: (2, 0), B: (2, 0), C: (1, 1)}
+
+
+def test_the_other_standings_are_read_once_the_pointers_are_written_and_while_time_lasts(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A presenter whose listing was not due has their standing read only after the
+    listings' pointers are written, and none is read once the pass is out of time: those
+    are read at a later pass."""
+    world.rows = {
+        A: _complete(A, "old-a", timedelta(hours=1)),
+        B: _complete(B, "old-b", timedelta(minutes=5)),
+        C: _complete(C, "old-c", timedelta(minutes=5)),
+    }
+    world.kind.opens = {A: [ListedItem(_page(1), EDITED)]}
+    started = time.monotonic()
+    run = sync.Pass(budget=PassBudget(started, started + 600), left=1000)
+    read: list[tuple[str, str]] = []
+
+    async def _still(src: Any, row: store.PresenterRow) -> bool | None:
+        if row.person == A:
+            return True
+        read.append((row.person, world.rows[A].complete_pass))
+        run.budget.stop_after = started  # out of time once this one is read
+        return False
+
+    monkeypatch.setattr(presenters, "still_presents", _still)
+    monkeypatch.setattr(listing, "STANDINGS_AT_ONCE", 1)
+    _pass(world, run=run)
+    assert read == [(B, world.rows[A].complete_pass)] and read[0][1] != "old-a"
+    assert (world.rows[B].state, world.rows[C].state) == ("stopped", "presenting")
+
+
+def test_a_value_error_inside_a_fetch_waits_as_a_failed_fetch(world: World) -> None:
+    """Fails when a conversion or parsing error inside a fetch is given up as an address
+    of no item, which no later pass would try again until the page is edited."""
+    world.rows = {A: _row(A, single_presenter_opt_in=True)}
+    world.kind.opens = {A: [ListedItem(_page(1), EDITED)]}
+    world.kind.fetch_raises = {_page(1): ValueError("a time that does not parse")}
+    result = _pass(world)
+    assert "no_address" not in result.reasons
+    assert result.waits[f"{1:032x}"][1:] == [1, "fetch_failed:ValueError"]
+
+
 def test_a_presenter_who_left_is_stopped_and_their_account_sends_nothing(world: World) -> None:
     world.rows = {
         A: _complete(A, "old-a", timedelta(hours=1)),
@@ -599,11 +705,9 @@ def test_a_failed_listing_keeps_the_last_complete_one(world: World) -> None:
 def test_a_listing_of_nothing_where_the_last_one_listed_items_is_a_failure(
     world: World,
 ) -> None:
-    world.rows = {
-        A: _complete(
-            A, "old-a", timedelta(hours=1), readable_count=40, single_presenter_opt_in=True
-        )
-    }
+    """Judged from the last listing's rows, never from the counts a pass wrote: a present
+    on an older build writes the row with them at 0, as here."""
+    world.rows = {A: _complete(A, "old-a", timedelta(hours=1), single_presenter_opt_in=True)}
     world.listing = [store.ListingRow(ORG, "support", SID, A, "old-a", _page(1), EDITED, EDITED)]
     world.copies = [_copy(1)]
     world.kind.opens = {A: []}
@@ -611,6 +715,12 @@ def test_a_listing_of_nothing_where_the_last_one_listed_items_is_a_failure(
     assert world.rows[A].complete_pass == "old-a" and world.rows[A].listing_failed_at
     # The old listing still holds page 1: it is kept.
     assert world.retired_with == [{f"{1:032x}": domain.mirror_uri(_page(1), SID)}]
+    # A listing of nothing after one that held nothing is a complete listing.
+    world.rows = {A: _complete(A, "old-a", timedelta(hours=1))}
+    world.listing = []
+    _pass(world)
+    assert world.rows[A].complete_pass not in ("", "old-a")
+    assert world.rows[A].listing_failed_at is None
 
 
 def test_once_nobody_presents_every_copy_is_retired(world: World) -> None:
@@ -864,7 +974,82 @@ def test_a_presenter_s_requests_draw_on_their_own_connection(world: World) -> No
     assert set(world.draws) == refs and len(refs) == 2
 
 
+# -- the pass over the real tables ----------------------------------------------------
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+def test_two_passes_run_their_statements_together_over_the_real_tables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two passes over the presenter, listing and set tables on clickhouse-local, the
+    copies and their lists faked. The first lists both presenters at once, interns each
+    item's set and fetches each item once. At the second, a presenter who left while not
+    due is stopped and sends nothing, their listing counts toward no item and is deleted,
+    and the item only they listed admits nobody and leaves what retirement keeps."""
+    w = World()
+    _edges(w, monkeypatch)
+    tables = ("knowledge_source_presenters", "knowledge_presenter_listing")
+    ch = KeptCH(tmp_path, *(ddl(t) for t in (*tables, "knowledge_presenter_sets")))
+    monkeypatch.setattr(store, "_default_client", lambda: ch)
+    opted = {"single_presenter_opt_in": True}
+    asyncio.run(store.write([_row(A, **opted), _row(B, **opted)]))
+    w.kind.opens = {
+        A: [ListedItem(_page(1), EDITED)],
+        B: [ListedItem(_page(1), EDITED), ListedItem(_page(2), EDITED)],
+    }
+
+    _pass(w)
+    first = {r.person: r for r in asyncio.run(store.source_rows(ORG, SID))}
+    assert {p: r.first_listing_state for p, r in first.items()} == {A: "complete", B: "complete"}
+    assert sorted(e[1] for e in w.events if e[0] == "copy") == [
+        (_uri(1), _set_of(A, B)),
+        (_uri(2), _set_of(B)),
+    ]
+    ids = [observed.presenter_set_id(m) for m in ([A, B], [B], [A])]
+    assert asyncio.run(store.known_sets(ORG, MIRROR, ids)) == set(ids[:2])
+
+    w.copies = [_copy(1, presenters=(A, B)), _copy(2, presenters=(B,))]
+    w.standing = {B: False}
+    w.events, w.kind.calls = [], []
+    _pass(w)
+    rows = {r.person: r for r in asyncio.run(store.source_rows(ORG, SID))}
+    assert (rows[A].state, rows[B].state) == ("presenting", "stopped")
+    assert w.kind.calls == []  # neither was due, and nothing changed upstream
+    assert dict(e[1] for e in w.events if e[0] == "list") == {
+        _uri(1): _set_of(A),
+        _uri(2): access_list.UNREAD,
+    }
+    assert asyncio.run(store.known_sets(ORG, MIRROR, ids)) == set(ids)
+    assert w.retired_with[-1] == {f"{1:032x}": _uri(1)}
+    left = asyncio.run(
+        ch.query_all(f"SELECT DISTINCT presenter, pass_id FROM {store.LISTING_TABLE}")
+    )
+    assert [(r["presenter"], r["pass_id"]) for r in left] == [(A, rows[A].complete_pass)]
+    assert (rows[A].readable_count, rows[B].readable_count) == (1, 2)
+
+
 # -- the cadence ----------------------------------------------------------------------
+
+
+def test_the_listing_bound_is_the_setting_up_to_half_the_listing_rows_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "knowledge_source_acl_stale_seconds", 3600)
+    assert listing.listing_bound_s() == 3600
+    monkeypatch.setattr(settings, "knowledge_source_acl_stale_seconds", 30 * 86_400)
+    assert listing.listing_bound_s() == observed.LISTING_BOUND_MAX_S
+
+
+def test_listings_start_in_a_pass_s_mirrored_phase_of_each_interval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first third of the three quarters of a pass in which it starts work, out of
+    each interval: 150 s of 900 s with the defaults, all of it at most."""
+    monkeypatch.setattr(settings, "knowledge_source_sync_max_pass_seconds", 600)
+    monkeypatch.setattr(settings, "knowledge_source_sync_interval_seconds", 900)
+    assert listing.listing_share() == pytest.approx(1 / 6)
+    monkeypatch.setattr(settings, "knowledge_source_sync_interval_seconds", 60)
+    assert listing.listing_share() == 1.0
 
 
 def test_the_cadence_is_the_stated_one_within_a_pass_s_interval_and_half_the_bound(
@@ -884,17 +1069,21 @@ def test_a_cadence_the_source_cannot_meet_is_refused_naming_the_smallest(
 ) -> None:
     monkeypatch.setattr(settings, "knowledge_source_acl_stale_seconds", 3600)
     monkeypatch.setattr(settings, "knowledge_source_sync_interval_seconds", 900)
+    monkeypatch.setattr(settings, "knowledge_source_sync_max_pass_seconds", 600)
     assert listing.cadence_check(1800, presenters=10, requests=10, rate_rps=3) is None
     with pytest.raises(ValidationError) as above:
         listing.cadence_check(2400, presenters=0, requests=0, rate_rps=3)
     assert above.value.to_detail()["reason"] == "kind_options"
+    # 36 listings of 100 requests, four at once at 3 a second, fill the sixth of 1,800 s
+    # they start in; a 37th does not fit.
+    listing.cadence_check(1800, presenters=36, requests=100, rate_rps=3)
     with pytest.raises(ValidationError) as rate:
-        listing.cadence_check(1800, presenters=2000, requests=100, rate_rps=3)
+        listing.cadence_check(1800, presenters=37, requests=100, rate_rps=3)
     detail = rate.value.to_detail()
     assert (detail["reason"], detail["binds"], detail["smallest_s"]) == (
         "cadence_unmeetable",
         "rate",
-        16_680,
+        1860,
     )
     monkeypatch.setattr(settings, "knowledge_source_sync_interval_seconds", 1800)
     with pytest.raises(ValidationError) as turns:
@@ -916,9 +1105,12 @@ def test_a_new_present_waits_behind_those_waiting_or_past_what_the_rate_lists(
     assert asyncio.run(listing.join_state(WIKI, C)) == observed.PresenterState.PRESENTING
     world.rows[B] = _row(B, state="waiting")
     assert asyncio.run(listing.join_state(WIKI, C)) == observed.PresenterState.WAITING
-    # 108 presenters of 10,000 items fill a 1,800 s cadence at 3 a second, four at once.
-    world.rows = {f"p{n}@example.com": _row(f"p{n}@example.com") for n in range(216)}
-    world.reads = 0
+    # Listings of 10,000 items, four at once at the store's one request per 0.35 s, take
+    # 52.5 s each of the sixth of a 1,800 s cadence a pass's mirrored phase takes: the 34th
+    # presenter fits, a 35th waits.
+    world.rows = {f"p{n}@example.com": _row(f"p{n}@example.com") for n in range(33)}
+    assert asyncio.run(listing.join_state(WIKI, C)) == observed.PresenterState.PRESENTING
+    world.rows = {f"p{n}@example.com": _row(f"p{n}@example.com") for n in range(34)}
     assert asyncio.run(listing.join_state(WIKI, C)) == observed.PresenterState.WAITING
 
 

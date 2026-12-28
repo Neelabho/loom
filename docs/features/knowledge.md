@@ -3955,7 +3955,7 @@ stores one copy of each item in the namespace's mirror, and each copy names the 
 who presented their own account to the source and whose own complete listing held the
 item: the source answers `presenters_listed`. This build stores those copies and admits
 no reader to them: a copy's list names a presenter set, which no read path admits anyone
-through yet, so an observed source's copies are read by nobody. Only a kind whose
+through, so an observed source's copies are read by nobody. Only a kind whose
 release proves it lists per person takes it (its contract's `person_listing` word):
 another kind answers 422 `BAD_CONFIG`, `reason: capability_missing`, naming the word
 and the probe that did not pass. Until every Loom process runs the build that stores presenters, the
@@ -3975,20 +3975,24 @@ cadence used is at least the sync interval
 half is refused 422 `BAD_CONFIG`, `reason: kind_options`, and one below the smallest
 cadence the source's rate can list every presenter at is refused 422
 `cadence_unmeetable`, with that cadence in `smallest_s`. The rate is checked against the
-requests each presenter's last complete listing sent, lookups included. Each item is
+requests each presenter's last complete listing sent, lookups included, in the part of
+each sync interval a pass's mirrored sources start in, where the source's listings run. Each item is
 stored and embedded once, however many presenters list it, under the presenter set of
 those whose current listing holds it. An item only one presenter lists, or one the kind reports private to
 one person, is held back unstored unless the source offers the single-presenter opt-in
 and that presenter took it: the `single_presenter_offer` kind option, which an observed
 source alone takes, is on by default, and set false it holds every such item back
 whatever a presenter chose. A synced block whose content lives on another page is left
-out of an observed copy, since that page may be one only the fetching presenter opens. An
-item no presenter's current listing holds is retired at the next pass, every item once
-nobody presents; a listing of nothing where the last one listed items counts as failed
-and keeps their last one, so it retires nothing. Every pass checks that each presenter
-whose listing counts toward an item is still active and still reads the collection,
-listed this pass or not; one who is not is set `stopped`, their listing counts toward no
-item from that pass on, and their account sends no request. Each request through a
+out of an observed copy, since that page may be one only the fetching presenter opens.
+Every pass brings each copy's list to its presenter set before it fetches anything: a
+copy whose item no presenter's current listing holds, or holds only held back, admits
+nobody from the next pass on, and is retired in the first pass whose fetches all fit its
+bound, every copy once nobody presents. A listing of nothing where the presenter's last
+listing held items counts as failed and keeps their last one, so it retires nothing.
+After its listings, while it has time, every pass checks that each presenter whose
+listing counts toward an item is still active and still reads the collection; one who is
+not is set `stopped`, their listing counts toward no item from that pass on, and their
+account sends no request. Each request through a
 presenter's account reads their own presenter row again, so a stop, or a present through
 another account, ends the pass's use of their credential at its next request. A pass
 deletes the listings no presenter row names any more, so the listing rows hold about one

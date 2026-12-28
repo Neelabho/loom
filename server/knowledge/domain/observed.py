@@ -80,6 +80,10 @@ def joined(state: str) -> bool:
 # them, and the presenter rows' counts, only on a build that runs it, and no observed
 # source exists before `OBSERVED_MIGRATION`'s fleet mark.
 LISTING_MIGRATION: Final = 500
+# The most seconds a presenter's last complete listing admits them after it started,
+# whatever knowledge_source_acl_stale_seconds says: half the listing rows' TTL, a literal
+# in LISTING_MIGRATION, so no listing a presenter is judged by expires.
+LISTING_BOUND_MAX_S: Final = 604_800  # not a setting: the TTL cannot read one
 # Characters of the SHA-256 hex digest a presenter set is named by.
 SET_ID_CHARS: Final = 32
 
@@ -106,7 +110,7 @@ class Listed(Protocol):
 
 
 def fresh(presenter: Listed, bound_s: int, now: datetime) -> bool:
-    """Whether `presenter` admits: presenting, with a complete listing that ended within
+    """Whether `presenter` admits: presenting, with a complete listing that started within
     `bound_s` of `now` and not on a future clock. A listing that failed since leaves the
     last complete one standing until it ages past the bound."""
     return (
@@ -189,16 +193,19 @@ def listing_requests(items: int, page_size: int) -> int:
     return max(1, ceil(max(items, 0) / max(page_size, 1)))
 
 
-def smallest_cadence_s(*, presenters: int, requests: int, rate_rps: float, floor_s: int) -> int:
+def smallest_cadence_s(
+    *, presenters: int, requests: int, rate_rps: float, floor_s: int, share: float
+) -> int:
     """The smallest cadence, in whole minutes and `floor_s` at least, at which a source can
     list `presenters` presenters each taking `requests` requests a listing, at `rate_rps`
     requests a second on each presenter's own credential: each listing within
     LISTING_RATE_SHARE of its credential's rate, and every listing, LISTINGS_AT_ONCE at a
-    time, within one cadence."""
+    time, within the `share` of one cadence (above 0, 1 at most) that listings start in."""
     requests = max(requests, 1)
     own = requests / (rate_rps * LISTING_RATE_SHARE)
-    every = max(presenters, 0) * requests / (rate_rps * LISTINGS_AT_ONCE)
-    return max(floor_s, ceil(max(own, every) / 60) * 60)
+    every = max(presenters, 0) * requests / (rate_rps * LISTINGS_AT_ONCE * share)
+    # To the millisecond first, so a share's rounding error never adds a minute.
+    return max(floor_s, ceil(round(max(own, every), 3) / 60) * 60)
 
 
 def requests_per_day(*, presenters: int, requests: int, cadence_s: int) -> int:
@@ -208,15 +215,27 @@ def requests_per_day(*, presenters: int, requests: int, cadence_s: int) -> int:
 
 
 def admitted(
-    *, presenting: int, waiting: int, cadence_s: int, requests: int, rate_rps: float, floor_s: int
+    *,
+    presenting: int,
+    waiting: int,
+    cadence_s: int,
+    requests: int,
+    rate_rps: float,
+    floor_s: int,
+    share: float,
 ) -> int:
     """How many of `waiting` presenters, in the order they presented, the source can list
-    at `cadence_s` beside the `presenting` ones, each taking `requests` requests a listing:
-    the most whose total still fits (`smallest_cadence_s`)."""
+    at `cadence_s` beside the `presenting` ones, each taking `requests` requests a listing
+    in the `share` of each cadence listings start in: the most whose total still fits
+    (`smallest_cadence_s`)."""
     fits = 0
     for n in range(1, max(waiting, 0) + 1):
         need = smallest_cadence_s(
-            presenters=presenting + n, requests=requests, rate_rps=rate_rps, floor_s=floor_s
+            presenters=presenting + n,
+            requests=requests,
+            rate_rps=rate_rps,
+            floor_s=floor_s,
+            share=share,
         )
         if need > cadence_s:
             break
@@ -227,6 +246,7 @@ def admitted(
 __all__ = [
     "JOINED_STATES",
     "LISTINGS_AT_ONCE",
+    "LISTING_BOUND_MAX_S",
     "LISTING_MIGRATION",
     "LISTING_RATE_SHARE",
     "NOTICE",

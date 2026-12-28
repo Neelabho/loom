@@ -12,6 +12,7 @@ again under it would share.
 from __future__ import annotations
 
 import dataclasses
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -120,6 +121,14 @@ def test_the_listing_gate_names_its_migration() -> None:
     assert "loom.knowledge_presenter_listing" in text and "loom.knowledge_presenter_sets" in text
 
 
+def test_no_listing_a_presenter_is_judged_by_expires() -> None:
+    """Fails when the listing rows' TTL is less than twice the most a pass trusts a
+    listing for, so a raised setting would judge presenters by listings already gone."""
+    text = (MIGRATIONS / f"{observed.LISTING_MIGRATION:03d}_observed_listing.sql").read_text()
+    [ttl] = re.findall(r"TTL toDateTime\(listed_at\) \+ INTERVAL (\d+) SECOND", text)
+    assert int(ttl) == 2 * observed.LISTING_BOUND_MAX_S
+
+
 def test_a_presenter_set_has_one_id_whatever_the_order_of_its_members() -> None:
     """Fails when two listings of the same people intern two sets, or two sets share one."""
     one = observed.presenter_set_id(["b@example.com", "a@example.com", "b@example.com"])
@@ -157,20 +166,34 @@ def test_the_cadence_a_rate_meets_grows_with_presenters_and_requests() -> None:
     assert observed.listing_requests(0, 100) == 1
     assert observed.listing_requests(250, 100) == 3
     floor = 900
-    small = observed.smallest_cadence_s(presenters=1, requests=1, rate_rps=3, floor_s=floor)
+    whole: dict[str, Any] = {"rate_rps": 3, "share": 1.0}
+    small = observed.smallest_cadence_s(presenters=1, requests=1, floor_s=floor, **whole)
     assert small == floor
-    assert observed.smallest_cadence_s(presenters=1, requests=0, rate_rps=3, floor_s=0) == 60
+    assert observed.smallest_cadence_s(presenters=1, requests=0, floor_s=0, **whole) == 60
     # 2,000 presenters of 100 requests a listing each, four at once, 3 a second: 16,667 s,
     # rounded up to the minute.
-    many = observed.smallest_cadence_s(presenters=2000, requests=100, rate_rps=3, floor_s=floor)
+    many = observed.smallest_cadence_s(presenters=2000, requests=100, floor_s=floor, **whole)
     assert many == 16_680
     assert observed.requests_per_day(presenters=10, requests=3, cadence_s=1800) == 1440
+
+
+def test_the_cadence_counts_only_the_share_of_it_listings_start_in() -> None:
+    """Fails when listings are taken to run through the whole cadence while they start in
+    only a share of each interval: a source would admit presenters it cannot list."""
+    kw: dict[str, Any] = {"requests": 100, "rate_rps": 3, "floor_s": 0}
+    # 18 presenters of 100 requests, four at once at 3 a second: 150 s of listing, which a
+    # sixth of each cadence holds at 900 s and not below.
+    assert observed.smallest_cadence_s(presenters=18, share=1 / 6, **kw) == 900
+    assert observed.smallest_cadence_s(presenters=19, share=1 / 6, **kw) == 960
+    assert observed.smallest_cadence_s(presenters=18, share=1.0, **kw) == 180
+    # The edge: 18 fit a 900 s cadence at that share, the 19th waits.
+    assert observed.admitted(presenting=10, waiting=20, cadence_s=900, share=1 / 6, **kw) == 8
 
 
 def test_waiting_presenters_are_admitted_while_the_cadence_still_holds() -> None:
     """Fails when a waiting presenter is admitted past what the rate lists at the cadence,
     or one that fits is kept waiting."""
-    kw: dict[str, Any] = {"requests": 100, "rate_rps": 3, "floor_s": 900}
+    kw: dict[str, Any] = {"requests": 100, "rate_rps": 3, "floor_s": 900, "share": 1.0}
     # One listing of 100 requests at 4 at once, 3 a second: 108 presenters fit 900 s.
     assert observed.admitted(presenting=100, waiting=20, cadence_s=900, **kw) == 8
     assert observed.admitted(presenting=108, waiting=5, cadence_s=900, **kw) == 0

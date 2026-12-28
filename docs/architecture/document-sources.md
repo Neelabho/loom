@@ -4618,10 +4618,12 @@ pass runs each sync interval and decides itself which presenters are due.
    (`sharing.person_role`), read for the person, never for a caller. A person who fails
    the check is set `stopped` and their account sends no request. A read that fails skips
    them for the pass and leaves their row, so their last listing ages past the bound.
-   Every other presenter whose current listing counts toward an item's set is checked
-   the same way in the same pass, `observed_listing.STANDINGS_AT_ONCE` at a time, so a
-   person deactivated or removed from the collection while their listing was not due
-   counts toward no set from that pass on, and an item only they listed is retired.
+   Once the listings of step 3 end and their pointers are written, every other presenter
+   whose current listing counts toward an item's set is checked the same way,
+   `observed_listing.STANDINGS_AT_ONCE` at a time, until the pass is out of time (the
+   rest are checked at a later pass), so a person deactivated or removed from the
+   collection while their listing was not due counts toward no set from that pass on, and
+   an item only they listed admits nobody.
 3. **List.** The listing runs through the presenter's own connected account
    (`connected_accounts.presenter_access`), in an upstream draw scope keyed by their
    connection (`upstream_draw.credential_ref(connection_id=...)`), so every request
@@ -4635,10 +4637,12 @@ pass runs each sync interval and decides itself which presenters are due.
    and none starts once the pass is out of time. The listing writes its rows into
    `loom.knowledge_presenter_listing` a page at a time, under a new pass id. Only once
    it completes does the presenter row's `complete_pass` move to that pass id, with
-   `last_complete_listing_at` set to the listing's start. A listing that fails, or one
-   that lists nothing where the last one listed items, sets `listing_failed_at` and
-   leaves the last complete listing standing until it ages past the bound. A first
-   listing that fails reads `failed`. Once the pointers moved, the pass deletes every
+   `last_complete_listing_at` set to the listing's start; the pass writes the pointers as
+   soon as its listings end, before anything else it does. A listing that fails, or one
+   that lists nothing where the presenter's last complete listing still holds rows, sets
+   `listing_failed_at` and leaves the last complete listing standing until it ages past
+   the bound. A first listing that fails reads `failed`. Once the pointers moved, the
+   pass deletes every
    listing that began before it and that no presenting or waiting person's row names
    (`presenters.delete_superseded`): one a later listing replaced, one that failed, a
    stopped person's.
@@ -4651,22 +4655,27 @@ pass runs each sync interval and decides itself which presenters are due.
    unless every presenter who lists it opted in to storing the items only they open
    (`observed.held_back`) while the source offers that opt-in (the
    `single_presenter_offer` kind option, default on). Every other item's presenter set
-   is interned in `loom.knowledge_presenter_sets` before any copy names it. A stored
-   copy at the listed revision has its access list rewritten, with no embedding, only
-   when its set changed. A copy whose listed revision differs from its stored one first
-   takes only what its stored list and its set both admit (`access_list.common`): its
-   set while that did not change, nobody while it did, so a fetch that waits or is given
-   up leaves no presenter who lost the item reading the old text. A new revision is
-   fetched once, through the presenter who listed it first (the next one whose account
-   opens when theirs does not), and written as the kind's sync writes it. A synced block
+   is interned in `loom.knowledge_presenter_sets` before any copy names it. Every stored
+   copy's access list is then brought to its item's set, with no embedding and only
+   where it changed, before any fetch: a copy whose item no current listing holds, or
+   holds only held back, is written unread, which admits nobody. A copy whose listed
+   revision differs from its stored one takes only what its stored list and its set both
+   admit (`access_list.common`): its set while that did not change, nobody while it did,
+   so a fetch that waits or is given up leaves no presenter who lost the item reading the
+   old text. Then each new revision is fetched once, through the presenter who listed it
+   first (the next one whose account opens when theirs does not), and written as the
+   kind's sync writes it. The fetches stop at the pass's document bound
+   (`knowledge_source_mirror_documents_per_pass`, shared by the mirrored phase) or its
+   time, and the rest wait for a later pass; no list waits on them. A synced block
    whose content lives under another page's block is left out of the fetched text,
    counted with the page's left-out blocks (`notion.page_blocks` without
    `synced_copies`): that page may be one only the fetching presenter opens, and the copy
    is read by every presenter of this one.
-5. **Retire.** A stored copy whose item no current listing holds, or holds only held
-   back, is retired, so once nobody presents every copy is retired. A listing of nothing
-   where the last one listed items fails (step 3) and moves no current listing, so an
-   upstream outage that empties a listing retires nothing.
+5. **Retire.** In a pass whose fetches all ran, a stored copy whose item no current
+   listing holds, or holds only held back, is retired, so once nobody presents every copy
+   is retired; until then step 4 has written its list unread. A listing of nothing where
+   the presenter's last complete listing still holds rows fails (step 3) and moves no
+   current listing, so an upstream outage that empties a listing retires nothing.
 
 For a kind whose listing is a complete enumeration (its `person_listing` proof), an item
 missing from a complete listing leaves that presenter's set at the next pass. For any
@@ -4680,8 +4689,10 @@ characters of the SHA-256 of the sorted, distinct members as a JSON array
 (`observed.presenter_set_id`). The access check admits
 nobody by a presenter set in this build, so a copy is stored and kept current but
 answers no read; a set's readers are to be its members whose own presenter row is
-`presenting` with a complete listing within the bound
-(`knowledge_source_acl_stale_seconds`, `observed.fresh`). A list that names a set and
+`presenting` with a complete listing started within the bound
+(`knowledge_source_acl_stale_seconds`, `observed.fresh`), read as 604,800 s at most
+(`observed.LISTING_BOUND_MAX_S`), half the listing rows' TTL, so no listing a presenter
+is judged by expires. A list that names a set and
 anything else, and a set id that does not parse, read as unread. A pass writes the
 presenter rows under the namespace's sources lease, and each row only where its version
 is still the one the pass read, so a present or a stop made during the pass keeps its
@@ -4698,7 +4709,12 @@ requests as the most any presenting or waiting person's last complete listing se
 at least what listing the stored items takes at the kind's page size, all a source no
 presenter has listed yet has to go on. Each presenter's listing may use half their
 credential's rate (`observed.LISTING_RATE_SHARE`), and every listing, up to
-`observed.LISTINGS_AT_ONCE` at a time, must fit within one cadence. Inspect's counts and
+`observed.LISTINGS_AT_ONCE` at a time, must fit in the share of one cadence that listings
+start in (`observed_listing.listing_share`): the source's turn runs in a pass's mirrored
+phase, the first third of the three quarters of `knowledge_source_sync_max_pass_seconds`
+in which a pass starts work, so the share is that phase over the sync interval (150 s of
+each 900 s with the defaults). A listing begun in the phase may run past it, and the
+estimate does not count that time. Inspect's counts and
 the worklist entry come from one aggregate read of the presenter rows
 (`presenters.tally`). When the smallest cadence that lists everyone is above half the
 bound, the most an add or update takes, the worklist entry says that no cadence within

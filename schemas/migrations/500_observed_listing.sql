@@ -6,14 +6,14 @@
 -- names, so a complete listing replaces the last one by moving that pointer. Once a pass
 -- has moved past a listing no presenter row names (one replaced, failed, or a stopped
 -- person's), it deletes it with a lightweight delete, so the table holds about one
--- listing per presenter. The TTL is the backstop: a literal, twice the most a permission
--- bound may be (604,800 s), since a TTL cannot read a setting, so raising the bound never
--- expires a listing it still trusts. A partition holds one day's listings, so a whole
--- day's part drops once its rows expire, however often the source is listed after it.
--- `namespace` is the
--- source's, so its namespace's erasure deletes the rows, and `presenter`, which
--- `user_id` repeats, the person's login handle. Upstream addresses and edit times, no
--- content. A user erasure deletes the person's rows
+-- listing per presenter. The TTL is the backstop: a literal, since a TTL cannot read a
+-- setting, twice the most a pass trusts a listing for (604,800 s: the pass reads
+-- knowledge_source_acl_stale_seconds as that at most, `observed.LISTING_BOUND_MAX_S`), so
+-- raising the setting never expires a listing a presenter is judged by. A partition holds
+-- one day's listings, so a whole day's part drops once its rows expire, however often the
+-- source is listed after it. `namespace` is the source's, so its namespace's erasure
+-- deletes the rows, and `presenter`, which `user_id` repeats, the person's login handle.
+-- Upstream addresses and edit times, no content. A user erasure deletes the person's rows
 -- (`knowledge_presenter_listing.delete`).
 CREATE TABLE IF NOT EXISTS loom.knowledge_presenter_listing
 (

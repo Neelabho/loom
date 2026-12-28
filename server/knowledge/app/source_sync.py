@@ -1207,7 +1207,7 @@ async def _sync_mirrored(
     mirrored source's turn runs alone, once those in flight finish. Their archive import
     legs spend the pass's leg time, as the namespace sources' do."""
     run = Pass(
-        budget=whole.budget.phase(1 - _MIRROR_SHARE),
+        budget=_mirrored_phase(whole.budget),
         left=int(settings.knowledge_source_mirror_documents_per_pass),
         leg_time=whole.leg_time,
     )
@@ -1218,6 +1218,18 @@ async def _sync_mirrored(
     order = _in_turn(mirrored, synced_at)
     turns = InFlight(settings.knowledge_source_worker_turn_concurrency)
     await turns.run(functools.partial(_start_mirrored, order, run, result))
+
+
+def _mirrored_phase(whole: PassBudget) -> PassBudget:
+    """The part of a pass's budget its mirrored sources' turns start in: the first
+    _MIRROR_SHARE of the time the pass starts work in."""
+    return whole.phase(1 - _MIRROR_SHARE)
+
+
+def mirrored_phase_s() -> float:
+    """Seconds from a pass's start in which its mirrored sources' turns start, an
+    observed source's listings among them (`_mirrored_phase`)."""
+    return _mirrored_phase(_budget()).seconds
 
 
 def _in_turn(
@@ -5873,6 +5885,7 @@ __all__ = [
     "listed_size",
     "mark_refetch",
     "mirror_state",
+    "mirrored_phase_s",
     "newest_first",
     "open_listing",
     "ours",
