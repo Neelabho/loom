@@ -293,8 +293,14 @@ def test_a_legs_error_is_kept_on_its_row_beside_its_misses() -> None:
         raise KeyError("rows")
     assert leg.misses == ["a write was lost", "KeyError: 'rows'"]
     assert leg.row()["verdict"] == "fail"
-    with pytest.raises(dsc.SpendCapReached), gov.recorded(_leg()):
+    leg = _leg()
+    leg.miss("a write was lost")
+    with pytest.raises(dsc.SpendCapReached), gov.recorded(leg):
         raise dsc.SpendCapReached()
+    # Saved as it stopped: `run_legs` withholds the row it finds and keeps its misses.
+    saved = leg.run.result["legs"]["failover"]["leg"]
+    assert (saved["verdict"], saved["reason"]) == ("withheld", dsc.SPEND_CAP)
+    assert saved["misses"] == ["a write was lost"]
 
 
 def test_a_part_withheld_keeps_the_leg_from_passing_without_hiding_a_miss() -> None:
@@ -1339,6 +1345,57 @@ def test_the_sample_writes_must_leave_an_outsiders_reach_with_the_revoke() -> No
     assert gov.reach_misses(True, True) == [
         "the sample writes still reach a reader without the revoked input"
     ]
+
+
+def test_the_revoke_holder_reads_the_sample_label_and_both_revokes_share_one_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    minted: dict[str, list[str]] = {}
+    copies: list[str] = []
+    served = iter([True, False] * 2)  # each part: before the revoke, then after it
+
+    def mint(_run: Any, subject: str, namespaces: list[str], *_a: Any, **_k: Any) -> str:
+        minted[subject] = list(namespaces)
+        return subject
+
+    def seed(*_a: Any, prefix: str, **_k: Any) -> int:
+        copies.append(prefix)
+        return 0
+
+    def mix(_run: Any, step: str, *_a: Any) -> tuple[gov.Window, gov.RevokeStream]:
+        got = gov.RevokeStream(holder={"rid": "t1"}, writes=1)
+        got.sent["t1"] = 1
+        return gov.Window(step, {}), got
+
+    monkeypatch.setattr(gov, "admin_api", lambda _run: _FakeApi())
+    monkeypatch.setattr(gov.dsc, "set_methods", lambda *_a: {})
+    monkeypatch.setattr(gov, "new_collection", lambda *_a: ("col-public", "term"))
+    monkeypatch.setattr(gov, "grant_public", lambda *_a: {"granted": True})
+    monkeypatch.setattr(gov, "mint_token", mint)
+    monkeypatch.setattr(gov, "sample_writes", lambda *_a: (7, [REMOVAL]))
+    monkeypatch.setattr(gov, "sample_served", lambda *_a: next(served))
+    monkeypatch.setattr(gov, "seed_shadows", seed)
+    monkeypatch.setattr(gov, "held_shadow_rows", lambda _run, _prefix: {"t1": 5})
+    monkeypatch.setattr(gov, "chunk_snapshot", lambda *_a: (5, 1))
+    monkeypatch.setattr(gov, "beside_mix", mix)
+    monkeypatch.setattr(gov, "log_cluster", lambda _run: "")
+    monkeypatch.setattr(gov, "flush_logs", lambda *_a, **_k: None)
+    size = type("Size", (), {"largest": 50})()
+    ch = _Ch([("rid:1", "SELECT 1 WHERE label_set_id IN {ls_l0:Array(UInt64)}")])
+    run = type("Run", (), {"ch": ch, "size": size, "result": {}, "out": ""})()
+    leg = gov.Leg("labelled", run)  # type: ignore[arg-type]
+    for method in ("hnsw", "codes_first"):
+        gov.revoke_part(leg, {"t1": 100}, ["t1"], method, {})
+    assert leg.misses == []
+    for method in ("hnsw", "codes_first"):
+        # The holder holds every entry of the sample label beside the revoked input, so
+        # it reads the shadows under the label predicate; the outsider lacks that input.
+        assert {gov.LAB_KEPT, gov.LAB_REVOKE} <= set(minted[f"bench-holder-{method}"])
+        outsider = minted[f"bench-outsider-{method}"]
+        assert gov.LAB_KEPT in outsider and gov.LAB_REVOKE not in outsider
+        assert leg.measured["revoke"][method]["rows_per_target"] == {"t1": 5}
+    # The second part tops up the first part's copy, whose rows lapse with it again.
+    assert copies == [gov.LAB_REVOKE_PREFIX] * 2
 
 
 def test_the_outsiders_search_counts_only_this_steps_sample_writes(

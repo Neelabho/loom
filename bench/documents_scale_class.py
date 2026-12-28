@@ -1702,12 +1702,15 @@ def set_methods(
     ready: dict[str, dict[str, Any]] = {}
     waited = stalled = 0.0
     while True:
-        for namespace in [n for n in serving if n not in ready]:
-            status = method_status(run, namespace, cls)
-            phase = status.get("phase")
-            if status.get("serving") == serving[namespace] and phase == "ready":
+        # Every pending scope is polled before any is judged stalled: one that turned
+        # ready in this poll resets the stall for the others.
+        polled = {n: method_status(run, n, cls) for n in serving if n not in ready}
+        for namespace, status in polled.items():
+            if status.get("serving") == serving[namespace] and status.get("phase") == "ready":
                 ready[namespace], stalled = status, 0.0
-            elif stalled >= run.index_wait_s or phase == "failed":
+        for namespace, status in polled.items():
+            phase = status.get("phase")
+            if namespace not in ready and (stalled >= run.index_wait_s or phase == "failed"):
                 raise NotBuilt(
                     f"{namespace}'s {serving[namespace]} did not serve within {stalled:,.0f} s "
                     f"(serving {status.get('serving')}, phase {phase}, reason "
@@ -3411,8 +3414,8 @@ MIXED: Final = frozenset(
 def run_legs(run: ClassRun, legs: Sequence[str], admitted: bool) -> Verdict:
     """Each leg in order, each row kept as it is measured. A leg the server, the store or
     the corpus cannot serve (`WITHHOLDS`) is withheld naming why; a leg that fails on an
-    error fails its row and the run goes on. At the spend cap the leg in progress and
-    every later one are withheld."""
+    error fails its row and the run goes on. At the spend cap the leg in progress, its
+    row keeping the misses and figures it saved, and every later one are withheld."""
     verdicts: list[str] = []
     capped = False
 
@@ -3435,7 +3438,8 @@ def run_legs(run: ClassRun, legs: Sequence[str], admitted: bool) -> Verdict:
             RUNNERS[leg](run, put)
         except SpendCapReached:
             capped = True
-            put("leg", row("withheld", SPEND_CAP))
+            saved = run.result.get("legs", {}).get(leg, {}).get("leg", {})
+            put("leg", {**saved, **row("withheld", SPEND_CAP)})
         except WITHHOLDS as e:
             put("leg", row("withheld", str(e)))
         except Exception as e:  # noqa: BLE001 — one leg's error fails its row, not the others

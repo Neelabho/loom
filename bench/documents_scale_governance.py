@@ -106,6 +106,8 @@ from server.memory.domain.run_reads import READ as RUN_READ
 from server.memory.store import label_sets_pg
 from server.observability.audit import audit_row
 from server.observability.otel_probes import AUDIT_CHECKPOINT_LAG_SQL, AUDIT_VERIFY_OPEN_SINCE_SQL
+from server.settings import Settings
+from server.workers.registry import worker_spec
 
 RECOVERY_S: Final = 300  # reads are back within the knowledge targets 5 minutes after a stop
 JOURNAL_LAND_S: Final = 60  # a restrictive change's journal record lands within a minute
@@ -157,7 +159,12 @@ REPORT_SHARE_SETTING: Final = "vector_method_report_share"
 CLEAR_SHARE_SETTING: Final = "vector_method_clear_share"
 SHARE_STEP: Final = 0.01  # the report share above the clear share, which must stay below it
 WATCH_PASSES: Final = 2  # the first pass to end after a change may have read the settings before
-WATCH_WAIT_S: Final = 1_200.0  # the threshold watch passes every 300 s, each within 200 s
+# The wait for those passes, from the threshold watch's own interval and pass deadline:
+# each pass an interval and a deadline after the last, beside the pass under way.
+_WATCH = worker_spec(dsc.THRESHOLD_WATCH)
+WATCH_WAIT_S: Final = (
+    WATCH_PASSES * _WATCH.interval_seconds + (WATCH_PASSES + 1) * _WATCH.deadline_seconds()
+)
 REVOKE_TARGETS: Final = 100
 REVOKE_SHARE: Final = 0.1  # of the largest collection, spread over the targets' shadows
 SAMPLE_WRITES: Final = 100
@@ -296,10 +303,13 @@ def recorded(leg: Leg) -> Iterator[None]:
     """The leg's error kept on its own row beside the misses it recorded: what withholds
     a leg in the class run (`dsc.WITHHOLDS`), such as a server that lacks what the leg
     measures, withholds a leg that has missed nothing yet, and any other error is a miss.
-    The spend cap goes on to `run_legs`, which stops the run there."""
+    The spend cap withholds the leg, its row saved with what it measured, and goes on to
+    `run_legs`, which stops the run there."""
     try:
         yield
     except dsc.SpendCapReached:
+        leg.withheld = dsc.SPEND_CAP
+        leg.save()
         raise
     except dsc.WITHHOLDS as e:
         if leg.misses:
@@ -1813,6 +1823,10 @@ def failover_parts(leg: Leg, shape: Shape) -> None:
 LAB_INPUT: Final = "lab-in-{}"
 LAB_REVOKE: Final = "lab-rev"
 LAB_PREFIX: Final = "labelled/"
+# The revoke parts' copied rows, one copy for both methods: the first part's rows carry
+# the label and removal the second part's sample writes are stored with, so they lapse
+# again with the second revoke, and the second part tops each shadow up to the same rows.
+LAB_REVOKE_PREFIX: Final = "labelled-rev-copy/"
 # The input whose entry a sample write's label keeps beside the revoked input's removal:
 # a label that names a namespace stores the write in its target's derived shadow.
 LAB_KEPT: Final = LAB_INPUT.format(0)
@@ -2625,8 +2639,10 @@ def revoke_part(
 ) -> None:
     """The grant to everyone behind the `chosen` targets' rows revoked with each of them
     on `method`, beside the mix (its readers under `readers`): reads keep their targets,
-    the holder's statements carry no removal condition, no row moves, no write fails, and
-    the sample writes leave the reach of a reader without the revoked input."""
+    the statements of the holder, who holds the revoked input and the sample label's
+    entry, read the shadows under the label predicate with no removal condition, no row
+    moves, no write fails, and the sample writes leave the reach of a reader without the
+    revoked input."""
     run = leg.run
     step = f"labelled-revoke-{method}"
     api = admin_api(run)
@@ -2652,14 +2668,15 @@ def revoke_part(
             dict.fromkeys(chosen, each),
             [label],
             step=step,
-            prefix=f"labelled-rev-{method}/",
+            prefix=LAB_REVOKE_PREFIX,
             removed=entries,
         )
+        copied = held_shadow_rows(run, LAB_REVOKE_PREFIX)
         shadows = [shadow_of(t) for t in chosen]
         before = chunk_snapshot(run, shadows)
         api.ok("grants.revoke", {"org": ds.ORG, "namespace": LAB_REVOKE, "subject": "everyone"})
         since = time.time() - 5
-        holder = mint_token(run, f"bench-holder-{method}", [LAB_REVOKE, *chosen])
+        holder = mint_token(run, f"bench-holder-{method}", [LAB_REVOKE, LAB_KEPT, *chosen])
         seconds = float(WINDOW_S)
 
         async def stream() -> RevokeStream:
@@ -2689,7 +2706,7 @@ def revoke_part(
             f"revoke.{method}",
             {
                 "targets": len(chosen),
-                "rows_per_target": each,
+                "rows_per_target": {t: copied.get(t, 0) for t in chosen},
                 "label_set_id": str(label),
                 "removals": entries,
                 "outsider_served": {"before": reached, "after": still},
@@ -3313,8 +3330,6 @@ def plan_withheld(plan: Mapping[str, Any]) -> str:
 def export_cap_refusal(cap: Any) -> str:
     """Why the pack cannot be judged under the export cap in force: it is not the catalog's
     default, which the pack's size is judged against."""
-    from server.settings import Settings
-
     default = Settings.model_fields[EXPORT_CAP_SETTING].default
     return "" if int(cap) == default else f"{EXPORT_CAP_SETTING} is {cap}, not its default"
 

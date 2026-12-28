@@ -236,6 +236,22 @@ def test_the_spend_cap_withholds_the_leg_in_progress_and_every_later_one(
     assert run.result["spend"]["total_usd"] == 50.0
 
 
+def test_a_leg_stopped_at_the_spend_cap_keeps_the_misses_and_figures_it_saved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _run(_Ch(usd=[1.0, 50.0]))
+    saved = dsc.row("fail", "a write was lost", misses=["a write was lost"], measured={"s": 3})
+
+    def failover(r: dsc.ClassRun, _put: dsc.Put) -> None:
+        # As an extra leg saves its row after every part, then a mix window reaches the cap.
+        r.result.setdefault("legs", {}).setdefault("failover", {})["leg"] = saved
+        r.charge()
+
+    monkeypatch.setitem(dsc.RUNNERS, "failover", failover)
+    assert dsc.run_legs(run, ["failover"], admitted=True) == "withheld"
+    assert run.result["legs"]["failover"]["leg"] == {**saved, **dsc.row("withheld", dsc.SPEND_CAP)}
+
+
 def test_a_run_that_does_not_admit_marks_every_row_not_evidence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1369,6 +1385,30 @@ def test_every_scope_is_set_before_the_first_wait(monkeypatch: pytest.MonkeyPatc
     # A dry run and a set of each scope, then the waits.
     assert paths[:4] == ["knowledge.vector_search_set"] * 4
     assert paths.count("knowledge.vector_search_status") == 3
+
+
+def test_a_scope_turned_ready_in_a_poll_resets_the_stall_of_one_polled_before_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    building = _status("codes_first", "building")
+    statuses = {
+        "ns-a": iter([building, building, _status("hnsw", "ready")]),
+        "ns-b": iter([building, _status("hnsw", "ready")]),
+    }
+
+    def handle(path: str, body: dict[str, Any]) -> httpx.Response:
+        if path == "/v1/knowledge.vector_search_status":
+            answer = next(statuses[body["namespace"]], None) or pytest.fail("polled on")
+            return httpx.Response(200, json=answer)
+        if path == "/v1/admin/workers.status":
+            return httpx.Response(200, json={"workers": {dsc.GRAPH_BUILDER: {"state": "healthy"}}})
+        return httpx.Response(200, json=_status("codes_first", "queued"))
+
+    _serve(monkeypatch, handle)
+    run = _run()
+    run.index_wait_s = dsc.POLL_S  # the second poll is at the stall bound
+    got = dsc.set_methods(run, ["ns-a", "ns-b"], "hnsw")
+    assert {ns: s["phase"] for ns, s in got.items()} == {"ns-a": "ready", "ns-b": "ready"}
 
 
 def test_a_failed_graph_build_is_withheld_naming_its_reason(

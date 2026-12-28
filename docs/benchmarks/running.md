@@ -2002,12 +2002,13 @@ in its table's definition, so the run reports it and sets nothing for it.
 Three legs of the class run run only when `--leg` names them, after every other leg and
 in this order, each beside the load mix with one row under `legs.<leg>.leg` of the class
 report. A leg is `withheld` when a precondition refuses it, the server lacks an op or
-field it needs, or a setting it moves changed during the run, `unresolved` when the mix
-beside one of its parts was withheld (a missed rate, the spend cap, an unread spend or an
-entry that is not built, each named) or could not bound a knowledge read against its
-target, and `fail` on any miss; an error part-way is one more miss on the leg's own row,
-beside the misses it already recorded. A part that a precondition alone refuses is
-withheld while the others run, and the leg then cannot pass:
+field it needs, a setting it moves changed during the run, or a mix window reached the
+spend cap, which stops the leg there with the misses and figures it recorded,
+`unresolved` when the mix beside one of its parts was withheld (a missed rate, an unread
+spend or an entry that is not built, each named) or could not bound a knowledge read
+against its target, and `fail` on any miss; an error part-way is one more miss on the
+leg's own row, beside the misses it already recorded. A part that a precondition alone
+refuses is withheld while the others run, and the leg then cannot pass:
 
 ```bash
 PYTHONPATH=$PWD .venv/bin/python bench/documents_scale_class.py --capacity-class 10m \
@@ -2088,13 +2089,16 @@ to the lowest values the settings take, waits for two passes of the threshold wa
 expects every sampled shadow whose rows reach that report share to be listed. It then
 grants everyone on an input namespace, has a bot read a document there and one in a label
 input and write to each target, and checks that every write is stored in its target's
-shadow carrying the input's removal entry. It revokes the grant with the 100 largest
-targets on a graph and again on the compressed scan, and puts each target's documents
-method back as it found it, while searches for the public audience read a fresh
-collection granted to `public`. It reads `system.query_log` for the holder's statements
-on every replica of the Loom cluster (the connected server alone when there is none),
-and checks that a reader who holds the label input but not the revoked one is served the
-bot's writes before the revoke and not after it.
+shadow carrying the input's removal entry. It copies rows with that label and entry into
+the shadows of the 100 largest targets until they total 10% of the largest collection,
+one copy for both revokes, then revokes the grant with those targets on a graph and again
+on the compressed scan, and puts each target's documents method back as it found it,
+while searches for the public audience read a fresh collection granted to `public`. It
+reads `system.query_log` on every replica of the Loom cluster (the connected server alone
+when there is none) for the statements of a holder of both inputs, which must read the
+shadows under the label predicate with no removal condition, and checks that a reader
+who holds the label input but not the revoked one is served the bot's writes before the
+revoke and not after it.
 Beside each part the mix's bot, answer app and peak readers read under tokens minted
 again for their own subjects, each holding a fixed random half of the label inputs, so a
 shadow's label sets admit part of what each reads. The run's paired reads go under a
@@ -2131,7 +2135,7 @@ count the derived rows in `derived_outside_scope` and the decisions with an edge
 links, about 8 million embedding tokens at about 200 tokens a row, besides the
 extractor's model calls over the seeded meetings; the report holds the spend against
 `--spend-cap-usd`, read before and after each mix window of every leg, so a leg stops
-at the cap, its seeding counted. Every row it writes is in the bench org, and every setting a leg
+at the cap, its seeding counted, and is withheld with what it measured until then. Every row it writes is in the bench org, and every setting a leg
 changes is set back with `expected` when the leg ends, so a crashed run leaves at most
 one stale override, which the next run's `expected` refuses.
 
