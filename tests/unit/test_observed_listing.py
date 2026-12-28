@@ -7,14 +7,18 @@ first listing; a person who left or was deactivated whose account still sends a 
 or a failed standing read that changes their row; a failed or empty listing that moves
 the presenter's pointer, or retires what they listed; an item stored twice, fetched
 through someone who did not list it, or named by a set that was not interned first; a
-copy whose set did not change rewritten, or one whose set changed fetched again; an item
-one person opens stored without their opt-in; an item a non-enumerating listing dropped
-removed while a lookup still opens it; a copy kept once nobody presents; a stop raised
-inside a listing that reaches the pass wrapped, or after which it still writes; an item
-one person opens stored by their opt-in while the source does not offer it; a pass that writes over a present or stop made since it read the row; a
-waiting presenter admitted past what the rate lists, or out of the order they presented;
-a request drawn on a budget other than the presenter's own connection's; a cadence the
-rate cannot meet, or one past half the listing bound, taken.
+copy whose set did not change rewritten, or one whose set changed fetched again; a copy
+whose revision changed keeping a presenter who lost it while its fetch is given up; an
+item one person opens stored without their opt-in; an item a non-enumerating listing
+dropped removed while a lookup still opens it; a copy kept once nobody presents; a
+presenter who left while their listing was not due still counting toward an item; a stop
+raised inside a listing that reaches the pass wrapped, or after which it still writes;
+an item one person opens stored by their opt-in while the source does not offer it; a
+pass that writes over a present or stop made since it read the row; a waiting presenter
+admitted past what the rate lists, or out of the order they presented; a request drawn on
+a budget other than the presenter's own connection's, or a listing's requests counted
+other than as drawn; a listing no presenter row names left behind, or a current one
+deleted; a cadence the rate cannot meet, or one past half the listing bound, taken.
 """
 
 from __future__ import annotations
@@ -24,12 +28,14 @@ import contextlib
 import dataclasses
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from server.clients import notion as notion_client
 from server.clients import upstream_draw
 from server.code.app.index.pass_budget import PassBudget
 from server.core.errors import ValidationError
@@ -39,7 +45,8 @@ from server.knowledge.app import source_sync as sync
 from server.knowledge.app import source_sync_mirror as mirror_turn
 from server.knowledge.domain import access_list, observed
 from server.knowledge.domain import sources as domain
-from server.knowledge.domain.kinds import ListedItem, NativeDocument, notion
+from server.knowledge.domain.kinds import ListedItem, NativeDocument
+from server.knowledge.domain.kinds.base import SINGLE_PRESENTER_OFFER
 from server.knowledge.store import presenters as store
 from server.settings import settings
 from server.workers import pass_context
@@ -68,6 +75,15 @@ def _item_id(address: str) -> str:
     return address.rsplit("-", 1)[1]
 
 
+# The draw scope a presenter's requests run in, as the pass opened it.
+_DRAWING: ContextVar[SimpleNamespace] = ContextVar("drawing")
+
+
+def _drawn() -> None:
+    """One request drawn in the open scope, as every upstream call draws one."""
+    _DRAWING.get().drawn += 1
+
+
 @dataclasses.dataclass
 class Kind:
     """The kind fake: what each person's own account opens, and what it answered."""
@@ -79,11 +95,14 @@ class Kind:
     lookups: dict[str, bool] = dataclasses.field(default_factory=dict)
     lookup_fails: bool = False
     private: dict[str, bool | None] = dataclasses.field(default_factory=dict)
+    # What a fetch of an address raises.
+    fetch_raises: dict[str, Exception] = dataclasses.field(default_factory=dict)
     # Each request by person: ("list" | "lookup" | "fetch", address).
     calls: list[tuple[str, str, str]] = dataclasses.field(default_factory=list)
 
     async def _items(self, person: str) -> AsyncIterator[ListedItem]:
         self.calls.append((person, "list", ""))
+        _drawn()
         if person in self.failing:
             raise RuntimeError("the listing failed")
         for item in self.opens.get(person, []):
@@ -94,6 +113,7 @@ class Kind:
 
     async def lookup(self, presenter_conn: Any, address: str) -> bool:
         self.calls.append((presenter_conn.person, "lookup", address))
+        _drawn()
         if self.lookup_fails:
             raise RuntimeError("the lookup failed")
         return self.lookups.get(address, False)
@@ -103,6 +123,9 @@ class Kind:
 
     async def fetch(self, presenter_conn: Any, address: str) -> NativeDocument:
         self.calls.append((presenter_conn.person, "fetch", address))
+        _drawn()
+        if address in self.fetch_raises:
+            raise self.fetch_raises[address]
         return NativeDocument(
             source_uri=address,
             item_id=_item_id(address),
@@ -148,6 +171,8 @@ class World:
     # A present or stop the person makes while the pass runs, by person.
     meanwhile: dict[str, store.PresenterRow] = dataclasses.field(default_factory=dict)
     reads: int = 0
+    # Each delete of superseded listings: the time it was given, and the pointers it saw.
+    deletes: list[tuple[datetime, dict[str, str]]] = dataclasses.field(default_factory=list)
 
 
 def _row(person: str, **kw: Any) -> store.PresenterRow:
@@ -207,15 +232,53 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
         for address in sorted({r.address for r in held}):
             rows = [r for r in held if r.address == address]
             edits = [r.edited_at for r in rows if r.edited_at is not None]
+            members = tuple(sorted({r.presenter for r in rows}))
             out.append(
                 observed.ListedAddress(
                     address,
-                    tuple(sorted({r.presenter for r in rows})),
+                    members,
+                    observed.presenter_set_id(members),
                     max(edits) if edits else None,
                     min(rows, key=lambda r: (r.listed_at, r.presenter)).presenter,
                 )
             )
         return out
+
+    async def _delete_superseded(org: str, source_id: str, *, before: datetime) -> int:
+        # Every listing begun before `before` that no presenting or waiting row names.
+        kept = {
+            r.person: r.complete_pass
+            for r in w.rows.values()
+            if observed.joined(r.state) and r.complete_pass
+        }
+        w.deletes.append((before, dict(kept)))
+        gone = {
+            r.pass_id
+            for r in w.listing
+            if r.listed_at < before and kept.get(r.presenter) != r.pass_id
+        }
+        w.listing = [r for r in w.listing if r.pass_id not in gone]
+        return len(gone)
+
+    async def _tally(
+        org: str, source_id: str, *, fresh_from: datetime, now: datetime, besides: str = ""
+    ) -> store.Tally:
+        rows = [r for r in w.rows.values() if r.person != besides]
+        presenting = [r for r in rows if r.state == observed.PresenterState.PRESENTING]
+        waiting = [r for r in rows if r.state == observed.PresenterState.WAITING]
+        return store.Tally(
+            presenting=len(presenting),
+            waiting=len(waiting),
+            fresh=sum(
+                bool(r.complete_pass) and fresh_from <= r.last_complete_listing_at <= now
+                for r in presenting
+            ),
+            in_progress=sum(not r.complete_pass for r in presenting),
+            listing_requests=max(
+                (r.listing_requests for r in rows if observed.joined(r.state)), default=0
+            ),
+            waiting_since=min((r.consented_at for r in waiting), default=None),
+        )
 
     async def _dropped(
         org: str,
@@ -260,8 +323,12 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
         return SimpleNamespace(person=person)
 
     async def _refresh(src: Any, copies: Any, list_of: Any, behind: Any = None) -> set[Any]:
+        # Each copy brought to its list, one behind its item to what both lists admit.
         for c in copies:
-            w.events.append(("list", (c["source_uri"], list_of(c))))
+            target = list_of(c)
+            if behind is not None and behind(c):
+                target = access_list.common(access_list.from_json(c["access_json"]), target)
+            w.events.append(("list", (c["source_uri"], target)))
         return set()
 
     async def _sync_item(
@@ -286,15 +353,22 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
         return set()
 
     @contextlib.contextmanager
-    def _scope(org: str, cls: Any, *, credential_id: str, **_: Any) -> Iterator[None]:
+    def _scope(org: str, cls: Any, *, credential_id: str, **_: Any) -> Iterator[Any]:
         w.draws.append(credential_id)
-        yield
+        drawing = SimpleNamespace(drawn=0)
+        token = _DRAWING.set(drawing)
+        try:
+            yield drawing
+        finally:
+            _DRAWING.reset(token)
 
     monkeypatch.setattr(store, "source_rows", _source_rows)
     monkeypatch.setattr(store, "write", _write)
     monkeypatch.setattr(store, "write_listing", _write_listing)
     monkeypatch.setattr(store, "current_addresses", _current)
     monkeypatch.setattr(store, "dropped_addresses", _dropped)
+    monkeypatch.setattr(store, "delete_superseded", _delete_superseded)
+    monkeypatch.setattr(store, "tally", _tally)
     monkeypatch.setattr(store, "known_sets", _known)
     monkeypatch.setattr(store, "write_sets", _write_sets)
     monkeypatch.setattr(sync, "stored_copies_with_room", _copies)
@@ -421,6 +495,40 @@ def test_a_new_revision_is_fetched_through_the_presenter_who_listed_it_first(
     assert world.events[-1] == ("copy", (domain.mirror_uri(_page(1), SID), _set_of(A, B)))
 
 
+def test_a_changed_revision_whose_fetch_is_given_up_keeps_no_presenter_who_lost_it(
+    world: World,
+) -> None:
+    """C stops listing page 1 while A and B list a new revision of it, too large to
+    store: the old copy stays, read by nobody, until a fetch writes the new set. A copy
+    whose revision changed but whose set did not keeps its set."""
+    world.rows = {
+        p: _complete(p, f"old-{p[0]}", timedelta(hours=1), single_presenter_opt_in=True)
+        for p in (A, B, C)
+    }
+    world.copies = [_copy(1, presenters=(A, B, C)), _copy(2, presenters=(A, B))]
+    later = EDITED + timedelta(days=1)
+    world.kind.opens = {
+        A: [ListedItem(_page(1), later), ListedItem(_page(2), later)],
+        B: [ListedItem(_page(1), later), ListedItem(_page(2), later)],
+        C: [ListedItem(_page(3), EDITED)],
+    }
+    world.kind.fetch_raises = {
+        _page(1): notion_client.TooLarge("too large"),
+        _page(2): notion_client.TooLarge("too large"),
+    }
+    result = _pass(world)
+    lists = dict(e[1] for e in world.events if e[0] == "list")
+    assert lists[domain.mirror_uri(_page(1), SID)] == access_list.AccessList()
+    assert not access_list.allows(
+        lists[domain.mirror_uri(_page(1), SID)], subject=A, emails=frozenset({A})
+    )
+    assert lists[domain.mirror_uri(_page(2), SID)] == _set_of(A, B)
+    assert [e for e in world.events if e[0] == "copy"] == [
+        ("copy", (domain.mirror_uri(_page(3), SID), _set_of(C)))
+    ]
+    assert result.reasons == {"too_large": 2}
+
+
 def test_a_presenter_who_left_is_stopped_and_their_account_sends_nothing(world: World) -> None:
     world.rows = {
         A: _complete(A, "old-a", timedelta(hours=1)),
@@ -438,6 +546,32 @@ def test_a_presenter_who_left_is_stopped_and_their_account_sends_nothing(world: 
     assert world.rows[B].state == "stopped" and world.kind.requested(B) == []
     # B's last listing counts toward no set from this pass on: page 9 is retired.
     assert all(f"{9:032x}" not in listed for listed in world.retired_with)
+
+
+def test_a_presenter_who_left_while_not_due_counts_toward_no_item_at_the_next_pass(
+    world: World,
+) -> None:
+    """B was deactivated, or lost the collection, while their listing was not due: the
+    pass reads their standing all the same, sets them stopped, sends nothing through their
+    account, and retires the item only they listed. A failed read leaves a row as it is."""
+    world.rows = {
+        A: _complete(A, "old-a", timedelta(hours=1)),
+        B: _complete(B, "old-b", timedelta(minutes=5), single_presenter_opt_in=True),
+        C: _complete(C, "old-c", timedelta(minutes=5)),
+    }
+    world.listing = [
+        store.ListingRow(ORG, "support", SID, B, "old-b", _page(9), EDITED, EDITED),
+        store.ListingRow(ORG, "support", SID, C, "old-c", _page(9), EDITED, EDITED),
+    ]
+    world.copies = [_copy(9, presenters=(B, C))]
+    world.kind.opens = {A: [ListedItem(_page(1), EDITED)]}
+    world.standing = {B: False, C: None}
+    result = _pass(world)
+    assert world.rows[B].state == "stopped" and world.kind.requested(B) == []
+    assert world.rows[C].state == "presenting" and world.kind.requested(C) == []
+    # Page 9 is now C's alone, and C did not opt in: held back, so retired.
+    assert all(f"{9:032x}" not in listed for listed in world.retired_with)
+    assert result.kind_state[listing.KIND_STATE]["stopped"] == 1
 
 
 def test_a_failed_standing_read_skips_the_presenter_and_leaves_their_row(world: World) -> None:
@@ -518,7 +652,7 @@ def test_without_the_offer_an_item_one_presenter_opens_is_held_back_despite_the_
 ) -> None:
     world.rows = {A: _row(A, single_presenter_opt_in=True)}
     world.kind.opens = {A: [ListedItem(_page(1), EDITED)]}
-    off = dataclasses.replace(WIKI, kind_options={notion.SINGLE_PRESENTER_OFFER.key: False})
+    off = dataclasses.replace(WIKI, kind_options={SINGLE_PRESENTER_OFFER.key: False})
     result = sync.TurnResult()
     result.full = True
     started = time.monotonic()
@@ -571,6 +705,100 @@ def test_a_dropped_item_stays_while_a_lookup_opens_it(world: World) -> None:
     ]
     [listed] = world.retired_with
     assert sorted(listed) == [f"{1:032x}", f"{2:032x}"]
+
+
+def test_a_listing_s_requests_are_the_ones_its_scope_drew(world: World) -> None:
+    """Fails when a listing's requests are estimated from the items it kept rather than
+    counted as drawn, lookups included, or a failed listing counts one whatever it sent."""
+    world.kind.complete_enumeration = False
+    world.rows = {
+        A: _complete(
+            A, "old-a", timedelta(hours=1), readable_count=3, single_presenter_opt_in=True
+        ),
+        B: _complete(B, "old-b", timedelta(hours=1)),
+    }
+    world.listing = [
+        store.ListingRow(ORG, "support", SID, A, "old-a", _page(n), EDITED, EDITED)
+        for n in (1, 2, 3)
+    ]
+    world.kind.opens = {A: [ListedItem(_page(1), EDITED)]}
+    world.kind.lookups = {_page(2): True}
+    world.kind.failing = {B}
+    result = _pass(world)
+    # A: one listing request and two lookups; B: the one request its failed listing sent.
+    assert world.rows[A].listing_requests == 3
+    assert world.rows[B].listing_requests == 0 and world.rows[B].listing_failed_at
+    assert result.kind_state[listing.KIND_STATE]["requests"] == 4
+
+
+def test_listings_no_presenter_row_names_are_deleted_once_the_pointers_move(
+    world: World,
+) -> None:
+    """Fails when a replaced, failed or stopped person's listing outlives the pass that
+    moved past it, or a current listing, or one this pass wrote, is deleted."""
+    long_ago = EDITED - timedelta(days=1)
+    world.rows = {
+        A: _complete(A, "old-a", timedelta(hours=1)),
+        B: _complete(B, "old-b", timedelta(minutes=5)),
+        C: _complete(C, "old-c", timedelta(hours=1), state="stopped"),
+    }
+    world.listing = [
+        store.ListingRow(ORG, "support", SID, A, "older-a", _page(1), EDITED, long_ago),
+        store.ListingRow(ORG, "support", SID, A, "old-a", _page(1), EDITED, EDITED),
+        store.ListingRow(ORG, "support", SID, B, "failed-b", _page(2), EDITED, long_ago),
+        store.ListingRow(ORG, "support", SID, B, "old-b", _page(2), EDITED, EDITED),
+        store.ListingRow(ORG, "support", SID, C, "old-c", _page(3), EDITED, EDITED),
+    ]
+    world.kind.opens = {A: [ListedItem(_page(1), EDITED)]}
+    _pass(world)
+    [(before, kept)] = world.deletes
+    # Deleted once A's pointer moved to the listing this pass wrote, which it keeps.
+    assert kept == {A: world.rows[A].complete_pass, B: "old-b"}
+    assert sorted({(r.presenter, r.pass_id) for r in world.listing}) == [
+        (A, world.rows[A].complete_pass),
+        (B, "old-b"),
+    ]
+    assert all(r.listed_at >= before for r in world.listing if r.presenter == A)
+
+
+def test_an_observed_source_s_turn_is_its_listing_pass_in_the_mirror(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The sync pass dispatches an observed source to its listing pass, which runs in its
+    namespace's mirror: its copies, sets and state are the mirror's. With auth off no
+    pass syncs it."""
+    from server.knowledge.app import mirrors
+
+    unhomed = dataclasses.replace(WIKI, mirror="")
+    seen: list[str] = []
+
+    async def _ensure(org: str, namespace: str, **_: Any) -> str:
+        return MIRROR
+
+    async def _state(src: Any, mirror: str) -> dict[str, str]:
+        return {"detail": "{}", "state_value": ""}
+
+    @contextlib.asynccontextmanager
+    async def _charged(*_: Any, **__: Any) -> AsyncIterator[None]:
+        yield
+
+    async def _run_pass(src: Any, run: Any, result: Any) -> None:
+        seen.append(src.mirror)
+
+    monkeypatch.setattr(mirrors, "ensure_mirror", _ensure)
+    monkeypatch.setattr(sync, "mirror_state", _state)
+    monkeypatch.setattr(mirror_turn, "charged_to_mirror", _charged)
+    monkeypatch.setattr(listing, "run_pass", _run_pass)
+    turn = sync._turn_of(unhomed)
+    assert turn is listing.turn
+    started = time.monotonic()
+    run = sync.Pass(budget=PassBudget(started, started + 600), left=1000)
+    result = asyncio.run(turn(unhomed, {}, run))
+    assert seen == [MIRROR] and result.mirror == MIRROR and result.full
+    monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: True)
+    assert sync._syncable(unhomed)
+    monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: False)
+    assert not sync._syncable(unhomed)
 
 
 def test_a_lookup_that_fails_fails_the_listing(world: World) -> None:
@@ -656,12 +884,12 @@ def test_a_cadence_the_source_cannot_meet_is_refused_naming_the_smallest(
 ) -> None:
     monkeypatch.setattr(settings, "knowledge_source_acl_stale_seconds", 3600)
     monkeypatch.setattr(settings, "knowledge_source_sync_interval_seconds", 900)
-    assert listing.cadence_check(1800, presenters=10, items=1000, rate_rps=3) is None
+    assert listing.cadence_check(1800, presenters=10, requests=10, rate_rps=3) is None
     with pytest.raises(ValidationError) as above:
-        listing.cadence_check(2400, presenters=0, items=0, rate_rps=3)
+        listing.cadence_check(2400, presenters=0, requests=0, rate_rps=3)
     assert above.value.to_detail()["reason"] == "kind_options"
     with pytest.raises(ValidationError) as rate:
-        listing.cadence_check(1800, presenters=2000, items=10_000, rate_rps=3)
+        listing.cadence_check(1800, presenters=2000, requests=100, rate_rps=3)
     detail = rate.value.to_detail()
     assert (detail["reason"], detail["binds"], detail["smallest_s"]) == (
         "cadence_unmeetable",
@@ -670,7 +898,7 @@ def test_a_cadence_the_source_cannot_meet_is_refused_naming_the_smallest(
     )
     monkeypatch.setattr(settings, "knowledge_source_sync_interval_seconds", 1800)
     with pytest.raises(ValidationError) as turns:
-        listing.cadence_check(1200, presenters=0, items=0, rate_rps=3)
+        listing.cadence_check(1200, presenters=0, requests=0, rate_rps=3)
     assert (turns.value.to_detail()["binds"], turns.value.to_detail()["smallest_s"]) == (
         "turns",
         1800,
@@ -695,19 +923,20 @@ def test_a_new_present_waits_behind_those_waiting_or_past_what_the_rate_lists(
 
 
 def test_the_summary_counts_presenters_by_state_and_never_names_one(
-    monkeypatch: pytest.MonkeyPatch,
+    world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(settings, "knowledge_source_acl_stale_seconds", 3600)
-    monkeypatch.setattr(settings, "knowledge_source_sync_interval_seconds", 900)
-    now = datetime.now(UTC)
-    rows = [
-        _complete(A, "p", timedelta(minutes=5)),
-        _complete(B, "p", timedelta(hours=2)),
-        _row(C),
-        _row("d@example.com", state="waiting"),
-        _row("e@example.com", state="stopped"),
-    ]
-    found = listing.summary_of(WIKI, rows, 250, now)
+    async def _items(src: Any) -> int:
+        return 250
+
+    monkeypatch.setattr(listing, "_stored_items", _items)
+    world.rows = {
+        A: _complete(A, "p", timedelta(minutes=5)),
+        B: _complete(B, "p", timedelta(hours=2)),
+        C: _row(C),
+        "d@example.com": _row("d@example.com", state="waiting"),
+        "e@example.com": _row("e@example.com", state="stopped", listing_requests=90),
+    }
+    found = asyncio.run(listing.summary(WIKI))
     assert dataclasses.asdict(found) == {
         "presenters": 3,
         "stale": 2,  # B past the bound, C with no complete listing yet
@@ -715,8 +944,12 @@ def test_the_summary_counts_presenters_by_state_and_never_names_one(
         "in_progress": 1,
         "cadence_s": 1800,
         "smallest_cadence_s": 900,
+        # 250 stored items take 3 requests a listing; a stopped row's count is no listing.
         "listing_requests_per_day": 3 * 3 * 48,
     }
+    # The requests a presenter's last listing sent, past what the stored items take.
+    world.rows[A] = dataclasses.replace(world.rows[A], listing_requests=20)
+    assert asyncio.run(listing.summary(WIKI)).listing_requests_per_day == 3 * 20 * 48
 
 
 # -- the page store's scope -----------------------------------------------------------

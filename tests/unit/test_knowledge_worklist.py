@@ -988,19 +988,21 @@ def test_each_observed_source_with_people_waiting_is_one_entry_the_longest_waiti
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fails when an entry names a person or a count of them, a source other than an
-    observed one is read, the entries are not the longest waiting first, or a cadence an
-    admin just set is read from a lagging replica."""
+    observed one is read, the entries are not the longest waiting first, a label names a
+    cadence above the largest a source may set, or a cadence an admin just set is read
+    from a lagging replica."""
     since = datetime.fromisoformat(WAITED)
     wiki = _slack("wiki", kind="notion", access=OBSERVED_ACCESS, items=[])
     docs = _slack("docs", kind="notion", access=OBSERVED_ACCESS, items=[])
     idle = _slack("idle", kind="notion", access=OBSERVED_ACCESS, items=[])
     shared = _slack("shared", kind="notion", items=[])
+    monkeypatch.setattr(observed_listing, "cadence_ceiling_s", lambda: 3600)
     (total, capped, entries), asked = _observed_waiting(
         monkeypatch,
         [docs, idle, shared, wiki],
         {
             "wiki": observed_listing.Waiting(since, 3600),
-            "docs": observed_listing.Waiting(since + timedelta(hours=1), 2700),
+            "docs": observed_listing.Waiting(since + timedelta(hours=1), 3601),
         },
     )
     assert (total, capped) == (2, False)
@@ -1016,6 +1018,10 @@ def test_each_observed_source_with_people_waiting_is_one_entry_the_longest_waiti
         waiting_since=since.replace(tzinfo=None),
     )
     assert [e.target_key for e in entries] == ["wiki", "docs"]
+    assert entries[1].label == (
+        "no cadence within the bound lists everyone: raise "
+        "knowledge_source_acl_stale_seconds or the source's declared rate"
+    )
     assert asked == [("list", True), ("docs", True), ("idle", True), ("wiki", True)]
 
 

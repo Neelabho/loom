@@ -178,23 +178,23 @@ async def handle_knowledge_source_presenter_set(
         with sequential_reads():
             src = await _observed_source(org, source_id)
         prior = (await store.own_rows(org, [source_id], [person])).get(source_id)
-        held = prior is not None and observed.joined(prior.state)
+        held = prior if prior is not None and observed.joined(prior.state) else None
         cap = settings.knowledge_observed_presenters_max
-        if not held and await store.joined_count(org, source_id, besides=person) >= cap:
+        if held is None and await store.joined_count(org, source_id, besides=person) >= cap:
             raise ValidationError(
                 f"the source already has {cap} presenters "
                 "(knowledge_observed_presenters_max); nothing was recorded",
                 reason="limit_reached",
                 setting="knowledge_observed_presenters_max",
             )
-        if prior is not None and held:
-            state = prior.state  # presenting again keeps their state and their place
+        if held is not None:
+            state = held.state  # presenting again keeps their state and their place
         else:
             # Imported here: the listing pass imports this module.
             from server.knowledge.app import observed_listing
 
             state = (await observed_listing.join_state(src, person)).value
-        row = _presented(src, person, connection, input, prior, state=state)
+        row = _presented(src, person, connection, input, prior, held, state=state)
         await store.write([row])
     return _answer(row, changed=True)
 
@@ -205,14 +205,15 @@ def _presented(
     connection: str,
     input: KnowledgeSourcePresenterSetInput,
     prior: store.PresenterRow | None,
+    held: store.PresenterRow | None,
     *,
     state: str,
 ) -> store.PresenterRow:
-    """The row a present writes, in `state`. A presenter who presents again while they
-    present or wait keeps the time they began, which orders those waiting, so their place
-    too; through the same connection they keep their listing. Any other present starts
-    now, with none."""
-    held = prior if prior is not None and observed.joined(prior.state) else None
+    """The row a present writes, in `state`, above the version of `prior`, the person's
+    row as stored. A presenter who presents again while they present or wait (`held`:
+    `prior` while it is in a joined state) keeps the time they began, which orders those
+    waiting, so their place too; through the same connection they keep their listing.
+    Any other present starts now, with none."""
     row = store.presenter_row(
         src.org,
         src.namespace,
@@ -235,6 +236,7 @@ def _presented(
             listing_failed_at=held.listing_failed_at,
             readable_count=held.readable_count,
             held_back_count=held.held_back_count,
+            listing_requests=held.listing_requests,
         )
     return row
 

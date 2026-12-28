@@ -243,11 +243,13 @@ def private_to_one(item: ListedItem) -> bool | None:
 
 async def fetch(presenter_conn: Credential, address: str) -> NativeDocument:
     """The page at `address`, read through a person's own account and composed as the
-    sync composes its copy (`kinds.notion.page_document`), unwritten. ValueError for an
-    address of no page, before any request. A page `lookup` answers False for raises
-    `notion.NotFound`, and one the sync writes no copy of (`source_sync_notion.unwritten`)
-    `notion.TooLarge` past the size bound, else `NoText`; the client's other errors raise
-    as they are."""
+    sync composes its copy (`kinds.notion.page_document`), unwritten. Every synced copy
+    on it is left out unread, as one whose original cannot be read: its content is the
+    original's, which may sit on a page only this person opens, and the copy is stored
+    for every presenter of the page. ValueError for an address of no page, before any
+    request. A page `lookup` answers False for raises `notion.NotFound`, and one the sync
+    writes no copy of (`source_sync_notion.unwritten`) `notion.TooLarge` past the size
+    bound, else `NoText`; the client's other errors raise as they are."""
     page_id = page_id_of(address)
     if page_id is None:
         raise ValueError("not a page address")
@@ -255,7 +257,7 @@ async def fetch(presenter_conn: Credential, address: str) -> NativeDocument:
     if page is None:
         raise notion.NotFound(f"page {page_id}: not open", status=404)
     item = pages.page_item(page)
-    read = await pages.read_blocks(presenter_conn, page_id)
+    read = await pages.read_blocks(presenter_conn, page_id, synced_copies=False)
     uri = sync.source_uri_of(item)
     doc = kind.page_document(item, read.blocks, read.markdown, read.spans, uri=uri)
     if reason := pages.unwritten(doc):

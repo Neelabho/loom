@@ -9,8 +9,11 @@ read that takes an older version or another person's row, a count that counts st
 rows or the caller's own, a write that returns before it commits, and a removal that
 leaves the source's rows or deletes another source's. Of a listing: an address read
 from a presenter's older listing, a stopped or waiting presenter's, or another source's,
-an address repeated or skipped, a dropped address the new listing still holds, and a presenter set read from
-another mirror.
+an address repeated or skipped, a presenter list sent or named twice, a dropped address
+the new listing still holds, and a presenter set read from another mirror. Of the tally:
+a stopped row counted, a stale or future listing counted fresh, or the person presenting
+counted beside the others. Of the cleanup: a current listing, one begun since the pass
+started, or another source's deleted, or a superseded one left.
 """
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ from typing import Any
 
 import pytest
 
-from server.knowledge.domain.observed import PresenterState
+from server.knowledge.domain.observed import PresenterState, presenter_set_id
 from server.knowledge.store import presenters as store
 from tests.unit.ch_fake import RecordingCH
 from tests.unit.clickhouse_local import CLICKHOUSE, KeptCH, LocalCH, ddl
@@ -101,11 +104,13 @@ def test_a_person_s_own_rows_are_read_final_by_source_and_person() -> None:
         "listing_failed_at": None,
         "readable_count": 40,
         "held_back_count": 2,
+        "listing_requests": 9,
     }
     client = _Client([stored])
     found = asyncio.run(store.own_rows(ORG, [SID], ["reader@example.com"], ch=client))  # type: ignore[arg-type]
     assert found[SID].state == "waiting" and found[SID].complete_pass == "p1"
     assert (found[SID].readable_count, found[SID].held_back_count) == (40, 2)
+    assert found[SID].listing_requests == 9
     [(_, sql, params)] = client.calls
     assert f"FROM {store.TABLE} FINAL" in sql and "LIMIT 1 BY source_id" in sql
     assert params == {"org": ORG, "ids": [SID], "persons": ["reader@example.com"]}
@@ -139,6 +144,7 @@ def test_a_written_row_reads_back_whole() -> None:
         complete_pass="pass-7",
         last_complete_listing_at=listed,
         listing_failed_at=datetime(2026, 12, 20, 7, tzinfo=UTC),
+        listing_requests=12,
     )
     ch = RecordingCH()
     asyncio.run(store.write([row], ch=ch))  # type: ignore[arg-type]
@@ -276,6 +282,7 @@ async def test_the_current_listings_group_each_address_with_its_presenters(
         ("kb://b", both, "a@example.com"),
     ]
     assert found[0].presenters is found[1].presenters
+    assert found[0].set_id == found[1].set_id == presenter_set_id(both)
     # The latest edit any current listing gave, read back aware.
     assert found[0].edited_at == datetime(2026, 12, 1, 9, 5, tzinfo=UTC)
     assert await store.current_addresses(ORG, "other", ch=ch) == []  # type: ignore[arg-type]
@@ -331,3 +338,133 @@ async def test_the_known_sets_are_read_in_their_mirror_alone() -> None:
     found = await store.known_sets(ORG, "acl-one", [one, two], ch=ch)  # type: ignore[arg-type]
     assert found == {one}
     assert await store.known_sets(ORG, "acl-one", [], ch=ch) == set()  # type: ignore[arg-type]
+
+
+def _presenter_rows(*rows: tuple[str, str, str, str, int]) -> str:
+    """The presenter rows of SID, each (person, state, complete_pass, when it listed and
+    presented, the requests its listing sent)."""
+    values = ", ".join(
+        f"('{ORG}', 'support', '{SID}', '{person}', '{state}', '{pass_id}', "
+        f"'{at}', '{at}', {requests}, 1)"
+        for person, state, pass_id, at, requests in rows
+    )
+    return (
+        f"INSERT INTO {store.TABLE} (org, namespace, source_id, person, state, complete_pass, "
+        f"last_complete_listing_at, consented_at, listing_requests, version) VALUES {values}"
+    )
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+@pytest.mark.asyncio
+async def test_the_tally_counts_a_source_s_presenters_by_state_in_one_read(
+    tmp_path: Path,
+) -> None:
+    presenting, waiting = PresenterState.PRESENTING.value, PresenterState.WAITING.value
+    ch = KeptCH(
+        tmp_path,
+        ddl("knowledge_source_presenters"),
+        _presenter_rows(
+            ("a@example.com", presenting, "p1", "2026-12-20 08:00:00", 4),
+            ("b@example.com", presenting, "p2", "2026-12-19 08:00:00", 30),
+            ("c@example.com", presenting, "", "1970-01-01 00:00:00", 0),
+            ("d@example.com", waiting, "", "2026-12-20 07:00:00", 0),
+            ("e@example.com", waiting, "", "2026-12-20 06:00:00", 0),
+            ("f@example.com", PresenterState.STOPPED.value, "p6", "2026-12-20 08:00:00", 90),
+        ),
+    )
+    found = await store.tally(
+        ORG,
+        SID,
+        fresh_from=datetime(2026, 12, 20, 7, tzinfo=UTC),
+        now=datetime(2026, 12, 20, 9, tzinfo=UTC),
+        ch=ch,  # type: ignore[arg-type]
+    )
+    assert found == store.Tally(
+        presenting=3,
+        waiting=2,
+        fresh=1,
+        in_progress=1,
+        listing_requests=30,
+        waiting_since=datetime(2026, 12, 20, 6, tzinfo=UTC),
+    )
+    # The person presenting is left out; nobody waiting has no since.
+    besides = await store.tally(
+        ORG,
+        SID,
+        fresh_from=datetime(2026, 12, 20, 7, tzinfo=UTC),
+        now=datetime(2026, 12, 20, 7, 30, tzinfo=UTC),
+        besides="a@example.com",
+        ch=ch,  # type: ignore[arg-type]
+    )
+    assert (besides.presenting, besides.fresh) == (2, 0)
+    other = await store.tally(
+        ORG,
+        "other",
+        fresh_from=LISTED,
+        now=LISTED,
+        ch=ch,  # type: ignore[arg-type]
+    )
+    assert other == store.Tally(0, 0, 0, 0, 0, None)
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+@pytest.mark.asyncio
+async def test_a_superseded_listing_is_deleted_and_a_current_one_kept(tmp_path: Path) -> None:
+    presenting = PresenterState.PRESENTING.value
+    rows = [
+        _listing("a@example.com", "p0", "kb://a", minute=1),  # replaced by p1
+        _listing("a@example.com", "p1", "kb://a", minute=2),  # current
+        _listing("b@example.com", "p9", "kb://b", minute=3),  # failed
+        _listing("b@example.com", "p2", "kb://b", minute=4),  # current
+        _listing("c@example.com", "p3", "kb://c", minute=5),  # a stopped person's
+        _listing("a@example.com", "p4", "kb://a", minute=30),  # begun since the pass
+        dataclasses.replace(_listing("a@example.com", "p0", "kb://a"), source_id="other"),
+    ]
+    ch = KeptCH(
+        tmp_path,
+        ddl("knowledge_source_presenters"),
+        ddl("knowledge_presenter_listing"),
+        *_inserts(rows),
+        _presenters(
+            ("a@example.com", presenting, "p1", 2),
+            ("b@example.com", PresenterState.WAITING.value, "p2", 1),
+            ("c@example.com", PresenterState.STOPPED.value, "p3", 1),
+        ),
+    )
+    deleted = await store.delete_superseded(
+        ORG,
+        SID,
+        before=LISTED.replace(minute=10),
+        ch=ch,  # type: ignore[arg-type]
+    )
+    assert deleted == 3
+    left = await ch.query_all(
+        f"SELECT source_id, pass_id FROM {store.LISTING_TABLE} ORDER BY source_id, pass_id"
+    )
+    assert [(r["source_id"], r["pass_id"]) for r in left] == [
+        (SID, "p1"),
+        (SID, "p2"),
+        (SID, "p4"),
+        ("other", "p0"),
+    ]
+
+
+def test_superseded_listings_are_deleted_by_pass_id_in_bounded_statements(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a delete reads another table, which a replicated table refuses as a
+    mutation, waits for its mutation, names more pass ids than its bound, or is sent with
+    nothing to delete."""
+    ch = RecordingCH(strict=False)
+    asyncio.run(store.delete_superseded(ORG, SID, before=LISTED, ch=ch))  # type: ignore[arg-type]
+    assert ch.statements(kind="execute") == []
+    monkeypatch.setattr(store, "PASSES_PER_DELETE", 2)
+    ch = RecordingCH()
+    ch.on("SELECT DISTINCT pass_id", [{"pass_id": p} for p in ("p1", "p2", "p3")])
+    n = asyncio.run(store.delete_superseded(ORG, SID, before=LISTED, ch=ch))  # type: ignore[arg-type]
+    deletes = ch.statements(kind="execute")
+    assert n == 3 and [d.params["passes"] for d in deletes] == [["p1", "p2"], ["p3"]]
+    for d in deletes:
+        assert d.sql.startswith(f"DELETE FROM {store.LISTING_TABLE} WHERE")
+        assert "SELECT" not in d.sql and "lightweight_deletes_sync = 0" in d.sql
+        assert (d.params["org"], d.params["id"]) == (ORG, SID)

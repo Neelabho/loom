@@ -13,8 +13,10 @@ place; a stop refused for an old tab or a lost collection, or written after
 the source's removal; a present or stop that reads the source outside the lease or from a
 lagging replica; a list that shows a source on a collection the caller does not read or
 another person's state, a listing in progress for a person who waits, or drops a sent
-`unresolved` without naming it; and a present the
-op does not route to the person.
+`unresolved` without naming it; a present the
+op does not route to the person; and a listing pass that reads the caller's grants rather
+than the presenter's own, takes a deactivated person or one without the collection as
+presenting, or a failed read as an answer.
 """
 
 from __future__ import annotations
@@ -29,7 +31,7 @@ from typing import Any
 
 import pytest
 
-from server.auth import authz, reach, sharing
+from server.auth import authz, reach, scim, sharing
 from server.core.ch import sequential_reads_active
 from server.core.errors import LoomServerError
 from server.knowledge.api.models_presenters import KnowledgeSourcePresenterSetInput
@@ -39,7 +41,7 @@ from server.knowledge.app import presenters as app
 from server.knowledge.domain import observed
 from server.knowledge.domain import sources as domain
 from server.knowledge.domain.connected_accounts import ConnectedAccount
-from server.knowledge.domain.kinds import notion
+from server.knowledge.domain.kinds.base import SINGLE_PRESENTER_OFFER
 from server.knowledge.store import connected_accounts as connection_store
 from server.knowledge.store import presenters as store
 from server.knowledge.store import sources as source_store
@@ -403,7 +405,7 @@ def test_the_list_says_whether_the_source_offers_the_single_presenter_opt_in(
     [entry] = _list().presentable
     assert entry.single_presenter_offered is True
     world.sources = [
-        dataclasses.replace(s, kind_options={notion.SINGLE_PRESENTER_OFFER.key: False})
+        dataclasses.replace(s, kind_options={SINGLE_PRESENTER_OFFER.key: False})
         for s in world.sources
     ]
     [entry] = _list().presentable
@@ -524,3 +526,79 @@ def test_the_list_reads_no_state_for_a_caller_who_is_not_a_person_s_session(
 def test_a_state_this_build_does_not_know_reads_as_none() -> None:
     assert app._state_name("presenting") == "presenting"
     assert app._state_name("a-later-state") == ""
+
+
+# -- the standing the listing pass reads -----------------------------------------------
+
+
+def _standing(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    refused: bool | Exception = False,
+    role: Role | None | Exception = Role.VIEWER,
+) -> tuple[bool | None, list[tuple[str, ...]]]:
+    """`still_presents` for PERSON's row, run as the listing pass runs it, with no request
+    auth: a read of the caller's auth or of the caller's reach fails the test. Its answer,
+    and each read it made."""
+    asked: list[tuple[str, ...]] = []
+
+    async def _refuses(subject: str, *, org: str, **_: Any) -> bool:
+        asked.append(("provisioning", org, subject))
+        if isinstance(refused, Exception):
+            raise refused
+        return refused
+
+    async def _role(org: str, person: str, namespace: str) -> Role | None:
+        asked.append(("role", org, person, namespace))
+        if isinstance(role, Exception):
+            raise role
+        return role
+
+    def _caller(*_: Any, **__: Any) -> Any:
+        raise AssertionError("the listing pass binds no request auth")
+
+    monkeypatch.setattr(scim, "refuses_subject", _refuses)
+    monkeypatch.setattr(sharing, "person_role", _role)
+    monkeypatch.setattr(app, "current_auth", _caller)
+    monkeypatch.setattr(authz, "row_in_scope", _caller)
+    monkeypatch.setattr(authz, "row_reach", _caller)
+    row = store.presenter_row(
+        ORG,
+        "support",
+        SID,
+        PERSON,
+        connection_id="conn-1",
+        consented_at=datetime(2026, 12, 1, tzinfo=UTC),
+        notice_version=observed.NOTICE_VERSION,
+        version=1,
+    )
+    return asyncio.run(app.still_presents(WIKI, row)), asked
+
+
+def test_a_presenter_who_reads_the_collection_still_presents_on_their_own_grants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    found, asked = _standing(monkeypatch, role=Role.VIEWER)
+    assert found is True
+    assert asked == [("provisioning", ORG, PERSON), ("role", ORG, PERSON, "support")]
+    assert _standing(monkeypatch, role=Role.ADMIN)[0] is True
+
+
+def test_a_deactivated_presenter_no_longer_presents_and_no_role_is_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    found, asked = _standing(monkeypatch, refused=True)
+    assert found is False and asked == [("provisioning", ORG, PERSON)]
+
+
+def test_a_presenter_whose_grant_was_revoked_no_longer_presents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _standing(monkeypatch, role=None)[0] is False
+
+
+def test_a_failed_read_answers_none_never_an_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """None skips the presenter for the pass and leaves their row: neither stopped, as
+    False would, nor listed, as True would."""
+    assert _standing(monkeypatch, refused=RuntimeError("directory down"))[0] is None
+    assert _standing(monkeypatch, role=RuntimeError("grants down"))[0] is None

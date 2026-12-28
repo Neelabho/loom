@@ -3974,20 +3974,25 @@ cadence used is at least the sync interval
 `LOOM_KNOWLEDGE_SOURCE_ACL_STALE_SECONDS`. An add or update with a cadence above that
 half is refused 422 `BAD_CONFIG`, `reason: kind_options`, and one below the smallest
 cadence the source's rate can list every presenter at is refused 422
-`cadence_unmeetable`, with that cadence in `smallest_s`. Each item is stored and embedded
-once, however many presenters list it, under the presenter set of those whose current
-listing holds it. An item only one presenter lists, or one the kind reports private to
+`cadence_unmeetable`, with that cadence in `smallest_s`. The rate is checked against the
+requests each presenter's last complete listing sent, lookups included. Each item is
+stored and embedded once, however many presenters list it, under the presenter set of
+those whose current listing holds it. An item only one presenter lists, or one the kind reports private to
 one person, is held back unstored unless the source offers the single-presenter opt-in
 and that presenter took it: the `single_presenter_offer` kind option, which an observed
 source alone takes, is on by default, and set false it holds every such item back
-whatever a presenter chose. An item no presenter's current listing holds is retired at
-the next pass, every item once nobody presents; a listing that omits every item its
-presenter listed before counts as failed and keeps their last one, so it retires
-nothing. Before each presenter's listing the pass checks that the person is still active
-and still reads the collection; one who is not is set `stopped`, and their account sends
-no request. Each request through a presenter's account reads their own presenter row
-again, so a stop, or a present through another account, ends the pass's use of their
-credential at its next request. The [architecture
+whatever a presenter chose. A synced block whose content lives on another page is left
+out of an observed copy, since that page may be one only the fetching presenter opens. An
+item no presenter's current listing holds is retired at the next pass, every item once
+nobody presents; a listing of nothing where the last one listed items counts as failed
+and keeps their last one, so it retires nothing. Every pass checks that each presenter
+whose listing counts toward an item is still active and still reads the collection,
+listed this pass or not; one who is not is set `stopped`, their listing counts toward no
+item from that pass on, and their account sends no request. Each request through a
+presenter's account reads their own presenter row again, so a stop, or a present through
+another account, ends the pass's use of their credential at its next request. A pass
+deletes the listings no presenter row names any more, so the listing rows hold about one
+listing per presenter. The [architecture
 page](../architecture/document-sources.md#the-listing-pass) describes the pass.
 
 `knowledge.source.inspect` answers `observed` to an administrator of the source's
@@ -3996,7 +4001,8 @@ the bound), `waiting`, `in_progress` (first listing not complete), `cadence_s`,
 `smallest_cadence_s` and `listing_requests_per_day`. The dashboard shows them under the
 source's **Presenters** row. The namespace's worklist lists each observed source where
 people wait to be listed to its admins, kind `observed_waiting`, with the smallest cadence
-that lists everyone ([worklist](namespaces-and-sharing.md#people-waiting-on-an-observed-source-in-the-worklist)).
+that lists everyone, or, when that is above half the bound, the most an update takes, that
+no cadence within the bound does ([worklist](namespaces-and-sharing.md#people-waiting-on-an-observed-source-in-the-worklist)).
 The source's spend is its catalogue card's, as any source's
 ([spend per source](observability/cost-and-usage.md#spend-per-source)): its turns' writes
 and embeddings, booked to it in its mirror's ledger; a listing request carries no price.

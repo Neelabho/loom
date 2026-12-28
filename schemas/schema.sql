@@ -4829,7 +4829,8 @@ CREATE TABLE IF NOT EXISTS loom.knowledge_source_presenters
     `listing_failed_at` Nullable(DateTime64(3, 'UTC')),
     `version` UInt64,
     `readable_count` UInt32 DEFAULT 0,
-    `held_back_count` UInt32 DEFAULT 0
+    `held_back_count` UInt32 DEFAULT 0,
+    `listing_requests` UInt32 DEFAULT 0
 )
 ENGINE = ReplacingMergeTree(version)
 ORDER BY (org, source_id, person)

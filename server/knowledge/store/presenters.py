@@ -6,14 +6,16 @@ presenter held; and `loom.knowledge_presenter_sets`, the distinct presenter sets
 observed copies name.
 
 `presenter_row` builds every column of a row, the one builder a write goes through. A
-read takes a person's own rows (`own_rows`), every row of one source (`source_rows`), or
-counts the people who present to one source (`joined_count`); each decides what a person
-may do or read, so they run as decision reads with sequential consistency, which finds a
-row a write committed a moment ago on another replica. A listing is written a page at a
-time under its pass id (`listing_row`, `write_listing`); the source's current listings,
-the `complete_pass` of each presenting row, are read back whole, grouped by address, off
-one streamed response (`current_addresses`), and the addresses one listing held that a
-later one did not (`dropped_addresses`). A source's presenter and listing rows leave with
+read takes a person's own rows (`own_rows`), every row of one source (`source_rows`),
+counts the people who present to one source (`joined_count`), or tallies them by state in
+one row (`tally`); each decides what a person may do or read, so they run as decision
+reads with sequential consistency, which finds a row a write committed a moment ago on
+another replica. A listing is written a page at a time under its pass id
+(`write_listing`); the source's current listings, the `complete_pass` of each presenting
+row, are read back whole, grouped by address, off one streamed response
+(`current_addresses`), and the addresses one listing held that a later one did not
+(`dropped_addresses`). A listing no presenter row names any more is deleted once a pass
+has moved past it (`delete_superseded`). A source's presenter and listing rows leave with
 it (`delete_of_source`); its presenter sets stay with the mirror, whose other observed
 sources may name them."""
 
@@ -22,6 +24,7 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
+from itertools import batched
 from typing import Any, Final
 
 from server.core.ch import decision_reads, own_write_reads, query_tag
@@ -34,6 +37,7 @@ from server.knowledge.domain.observed import (
     FirstListingState,
     ListedAddress,
     PresenterState,
+    presenter_set_id,
 )
 
 TABLE: Final = "loom.knowledge_source_presenters"
@@ -68,6 +72,9 @@ class PresenterRow:
     # presenter, and those held back because only they list them and they did not opt in.
     readable_count: int = 0
     held_back_count: int = 0
+    # The upstream requests the presenter's last complete listing sent, lookups included:
+    # what the source's rate is checked against for each of its listings.
+    listing_requests: int = 0
 
 
 def presenter_row(
@@ -126,7 +133,8 @@ async def write(rows: Sequence[PresenterRow], *, ch: _CHClient | None = None) ->
 _SELECTED: Final = (
     "namespace, source_id, person, connection_id, consented_at, notice_version, state, "
     "version, single_presenter_opt_in, opt_in_spaces, first_listing_state, complete_pass, "
-    "last_complete_listing_at, listing_failed_at, readable_count, held_back_count"
+    "last_complete_listing_at, listing_failed_at, readable_count, held_back_count, "
+    "listing_requests"
 )
 
 
@@ -150,6 +158,7 @@ def _row(org: str, r: dict[str, Any]) -> PresenterRow:
         listing_failed_at=as_aware_utc(r["listing_failed_at"]),
         readable_count=int(r["readable_count"]),
         held_back_count=int(r["held_back_count"]),
+        listing_requests=int(r["listing_requests"]),
     )
 
 
@@ -209,6 +218,69 @@ async def joined_count(
 
 
 @dataclass(frozen=True, slots=True)
+class Tally:
+    """A source's presenter rows counted in one read: those presenting, of whom `fresh`
+    hold a complete listing that started within the bound and `in_progress` none yet;
+    those waiting, and when the first of them presented (None while nobody waits); and
+    the most requests any presenting or waiting person's last complete listing sent."""
+
+    presenting: int
+    waiting: int
+    fresh: int
+    in_progress: int
+    listing_requests: int
+    waiting_since: datetime | None
+
+
+async def tally(
+    org: str,
+    source_id: str,
+    *,
+    fresh_from: datetime,
+    now: datetime,
+    besides: str = "",
+    ch: _CHClient | None = None,
+) -> Tally:
+    """The source's `Tally`, the rows of `besides` left out, in one aggregate read on the
+    sort key's prefix. A complete listing is fresh when it started between `fresh_from`
+    and `now` (`observed.fresh`)."""
+    presenting, waiting = str(PresenterState.PRESENTING), str(PresenterState.WAITING)
+    with query_tag("knowledge.presenters.tally"), decision_reads(), own_write_reads():
+        row = await (ch or _default_client()).query_one(
+            "SELECT countIf(state = {presenting:String}) AS presenting, "
+            "countIf(state = {waiting:String}) AS waiting, "
+            "countIf(state = {presenting:String} AND complete_pass != '' "
+            "AND last_complete_listing_at BETWEEN {fresh_from:DateTime64(3)} "
+            "AND {now:DateTime64(3)}) AS fresh, "
+            "countIf(state = {presenting:String} AND complete_pass = '') AS in_progress, "
+            "maxIf(listing_requests, state IN {joined:Array(String)}) AS listing_requests, "
+            "minIf(consented_at, state = {waiting:String}) AS waiting_since "
+            f"FROM {TABLE} FINAL WHERE org = {{org:String}} AND source_id = {{id:String}} "
+            "AND person != {besides:String}",
+            params={
+                "org": org,
+                "id": source_id,
+                "besides": besides,
+                "presenting": presenting,
+                "waiting": waiting,
+                "joined": sorted(str(s) for s in JOINED_STATES),
+                "fresh_from": fresh_from,
+                "now": now,
+            },
+        )
+    r = row or {}
+    waits = int(r.get("waiting") or 0)
+    return Tally(
+        presenting=int(r.get("presenting") or 0),
+        waiting=waits,
+        fresh=int(r.get("fresh") or 0),
+        in_progress=int(r.get("in_progress") or 0),
+        listing_requests=int(r.get("listing_requests") or 0),
+        waiting_since=as_aware_utc(r["waiting_since"]) if waits else None,
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class ListingRow:
     """One item one listing of a presenter held: its address as the kind's sync writes
     it and its last edit (None when the upstream gave none)."""
@@ -251,34 +323,46 @@ async def current_addresses(
     org: str, source_id: str, *, ch: _CHClient | None = None
 ) -> list[ListedAddress]:
     """Every address the source's current listings hold, in address order, each with the
-    presenters whose listing holds it, sorted, its latest edit and the presenter who
-    listed it first. A presenter's current listing is the `complete_pass` of their row
-    while they present, read in the same statement with sequential consistency, so the
-    pointers a pass just moved count. One statement groups those rows by address, read
-    on the listing table's sort key and once, off one streamed response, never paged;
-    an equal presenter list is held once however many items share it."""
-    lists: dict[tuple[str, ...], tuple[str, ...]] = {}
+    presenters whose listing holds it, sorted, their set's id, its latest edit and the
+    presenter who listed it first. A presenter's current listing is the `complete_pass`
+    of their row while they present, read in the same statement with sequential
+    consistency, so the pointers a pass just moved count. One statement groups those rows
+    by address, read on the listing table's sort key and once, off one streamed response,
+    never paged. It numbers the distinct presenter lists (`set_no`) and sends each one's
+    members only on its first address, so a list is sent, held and named
+    (`observed.presenter_set_id`) once however many addresses share it."""
+    sets: dict[int, tuple[tuple[str, ...], str]] = {}
+    names: dict[str, str] = {}
     found: list[ListedAddress] = []
     with query_tag("knowledge.presenters.listed"), decision_reads(), own_write_reads():
         rows = stream_rows(
             ch or _default_client(),
-            "SELECT address, arraySort(groupUniqArray(presenter)) AS presenters, "
+            "SELECT address, "
+            "if(row_number() OVER (PARTITION BY members ORDER BY address) = 1, members, []) "
+            "AS presenters, dense_rank() OVER (ORDER BY members) AS set_no, edited_ms, first "
+            "FROM (SELECT address, arraySort(groupUniqArray(presenter)) AS members, "
             "toUnixTimestamp64Milli(max(edited_at)) AS edited_ms, "
             "argMin(presenter, listed_at) AS first "
             f"FROM {LISTING_TABLE} WHERE org = {{org:String}} AND source_id = {{id:String}} "
-            f"AND (presenter, pass_id) IN ({_CURRENT_PASSES}) "
-            "GROUP BY address ORDER BY address",
+            f"AND (presenter, pass_id) IN ({_CURRENT_PASSES}) GROUP BY address) "
+            "ORDER BY address",
             {"org": org, "id": source_id, "presenting": str(PresenterState.PRESENTING)},
         )
         async for r in rows:
-            members = tuple(str(p) for p in r["presenters"])
+            no = int(r["set_no"])
+            if (held := sets.get(no)) is None:
+                # The first address of its list, in address order: the one that sends it.
+                members = tuple(r["presenters"])
+                held = sets[no] = (members, presenter_set_id(members))
+            first = str(r["first"])
             ms = r["edited_ms"]
             found.append(
                 ListedAddress(
                     address=str(r["address"]),
-                    presenters=lists.setdefault(members, members),
+                    presenters=held[0],
+                    set_id=held[1],
                     edited_at=None if ms is None else _EPOCH + timedelta(milliseconds=int(ms)),
-                    first=str(r["first"]),
+                    first=names.setdefault(first, first),
                 )
             )
     return found
@@ -319,6 +403,50 @@ async def dropped_addresses(
             },
         )
     return [str(r["address"]) for r in found]
+
+
+# The listings a presenter row may still name: each presenting or waiting person's
+# `complete_pass`, on the presenter table's sort key.
+_KEPT_PASSES: Final = (
+    f"SELECT person, complete_pass FROM {TABLE} FINAL WHERE org = {{org:String}} "
+    "AND source_id = {id:String} AND state IN {joined:Array(String)} AND complete_pass != ''"
+)
+# Listings one delete names.
+PASSES_PER_DELETE: Final = 1_000  # not a setting: a bound on one statement's parameters
+
+
+async def delete_superseded(
+    org: str, source_id: str, *, before: datetime, ch: _CHClient | None = None
+) -> int:
+    """Delete the source's listings that began before `before` and that no presenting or
+    waiting person's row names (`complete_pass`): those a later complete listing replaced,
+    those that failed, and a stopped person's. Their pass ids are read first, with
+    sequential consistency, so the pointers a pass just moved count, and each delete names
+    them, PASSES_PER_DELETE at a time, a constant predicate a replicated table takes as a
+    mutation. A lightweight delete on the sort key's prefix, queued and not waited for:
+    only the pass deletes these rows, and it reads no listing a row does not name. The
+    listings deleted."""
+    client = ch or _default_client()
+    with query_tag("knowledge.presenters.superseded"), decision_reads(), own_write_reads():
+        found = await client.query_all(
+            f"SELECT DISTINCT pass_id FROM {LISTING_TABLE} WHERE org = {{org:String}} "
+            "AND source_id = {id:String} AND listed_at < {before:DateTime64(3)} "
+            f"AND (presenter, pass_id) NOT IN ({_KEPT_PASSES}) ORDER BY pass_id",
+            params={
+                "org": org,
+                "id": source_id,
+                "before": before,
+                "joined": sorted(str(s) for s in JOINED_STATES),
+            },
+        )
+    passes = [str(r["pass_id"]) for r in found]
+    for batch in batched(passes, PASSES_PER_DELETE):
+        await client.execute(
+            f"DELETE FROM {LISTING_TABLE} WHERE org = {{org:String}} AND source_id = {{id:String}} "
+            "AND pass_id IN {passes:Array(String)} SETTINGS lightweight_deletes_sync = 0",
+            params={"org": org, "id": source_id, "passes": list(batch)},
+        )
+    return len(passes)
 
 
 async def known_sets(
@@ -383,18 +511,22 @@ async def delete_of_source(org: str, source_id: str, *, ch: _CHClient | None = N
 __all__ = [
     "LISTING_TABLE",
     "NEVER",
+    "PASSES_PER_DELETE",
     "SETS_TABLE",
     "TABLE",
     "ListingRow",
     "PresenterRow",
+    "Tally",
     "current_addresses",
     "delete_of_source",
+    "delete_superseded",
     "dropped_addresses",
     "joined_count",
     "known_sets",
     "own_rows",
     "presenter_row",
     "source_rows",
+    "tally",
     "write",
     "write_listing",
     "write_sets",

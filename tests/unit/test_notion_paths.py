@@ -33,7 +33,15 @@ from server.knowledge.domain.sources import SYNC_WORKER_ACTOR, KnowledgeSource
 from server.knowledge.store import sources as store
 from server.settings import settings
 from tests.unit.clickhouse_local import CLICKHOUSE, LocalCH, ddl
-from tests.unit.notion_fake import EDITED, TOKEN, PageStore, oid, under_block, under_page
+from tests.unit.notion_fake import (
+    EDITED,
+    TOKEN,
+    PageStore,
+    oid,
+    paragraph,
+    under_block,
+    under_page,
+)
 
 X, Y = "person-x-own-token", "person-y-own-token"
 
@@ -542,6 +550,33 @@ async def test_a_fetch_composes_the_page_as_the_sync_writes_it_and_writes_nothin
     assert written == [fetched] and fetched.source_uri == _url(P)
     with pytest.raises(notion.NotFound):
         await notion_paths.fetch(Y, _url(P))
+
+
+@pytest.mark.asyncio
+async def test_a_fetch_leaves_out_a_synced_copy_whose_content_is_another_page_s(
+    fake: PageStore,
+) -> None:
+    """Fails when an observed copy holds the text of a block synced from another page,
+    which only the fetching person may open while every presenter of this page reads the
+    copy, or when the fetch reads that block at all. The sync under the integration's
+    credential reads it as before."""
+    _people(fake)
+    copy, original = oid(7, "5"), oid(8, "5")
+    fake.blocks[P] = [
+        paragraph("Own text."),
+        {
+            "type": "synced_block",
+            "id": copy,
+            "has_children": True,
+            "synced_block": {"synced_from": {"type": "block_id", "block_id": original}},
+        },
+    ]
+    fake.blocks[original] = [paragraph("Text only the original's page holds.")]
+    fetched = await notion_paths.fetch(X, _url(P))
+    assert "Own text." in fetched.text and "original's page" not in fetched.text
+    assert f"/blocks/{original}/children" not in fake.paths()
+    read = await pages.read_blocks(TOKEN, P)
+    assert "original's page" in read.markdown
 
 
 @pytest.mark.asyncio

@@ -3,12 +3,14 @@
 -- loom.knowledge_presenter_listing: the items one presenter's own account listed in one
 -- listing of an observed source, a row per address under the listing's `pass_id`. A
 -- presenter's current listing is the rows of the `complete_pass` their presenter row
--- names, so a complete listing replaces the last one by moving that pointer, with no
--- mutation; the rows of older or failed listings wait for the TTL. The TTL is a literal,
--- twice the most a permission bound may be (604,800 s), since a TTL cannot read a
--- setting: raising the bound never expires a listing it still trusts. A partition holds
--- one day's listings, so a whole day's part drops once its rows expire, however often
--- the source is listed after it. `namespace` is the
+-- names, so a complete listing replaces the last one by moving that pointer. Once a pass
+-- has moved past a listing no presenter row names (one replaced, failed, or a stopped
+-- person's), it deletes it with a lightweight delete, so the table holds about one
+-- listing per presenter. The TTL is the backstop: a literal, twice the most a permission
+-- bound may be (604,800 s), since a TTL cannot read a setting, so raising the bound never
+-- expires a listing it still trusts. A partition holds one day's listings, so a whole
+-- day's part drops once its rows expire, however often the source is listed after it.
+-- `namespace` is the
 -- source's, so its namespace's erasure deletes the rows, and `presenter`, which
 -- `user_id` repeats, the person's login handle. Upstream addresses and edit times, no
 -- content. A user erasure deletes the person's rows
@@ -60,8 +62,11 @@ SETTINGS non_replicated_deduplication_window = 1000;
 
 -- What a presenter's current listing holds, as the pass that moved it counted: the items
 -- stored for them, and those held back because only they list them and they did not opt
--- in. Connected accounts shows both.
+-- in. Connected accounts shows both. And the upstream requests that listing sent, which
+-- the source's rate is checked against.
 ALTER TABLE loom.knowledge_source_presenters
     ADD COLUMN IF NOT EXISTS `readable_count` UInt32 DEFAULT 0;
 ALTER TABLE loom.knowledge_source_presenters
     ADD COLUMN IF NOT EXISTS `held_back_count` UInt32 DEFAULT 0;
+ALTER TABLE loom.knowledge_source_presenters
+    ADD COLUMN IF NOT EXISTS `listing_requests` UInt32 DEFAULT 0;

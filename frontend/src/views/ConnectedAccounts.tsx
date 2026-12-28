@@ -394,6 +394,7 @@ function PresentToSources({ org, namespace, subject }: { org: string; namespace:
         <ul className="divide-y divide-border">
           {rows.map((row) => {
             const joined = row.presenter_state === "presenting" || row.presenter_state === "waiting";
+            const progress = presenterProgress(row);
             return (
               <li key={row.id} className="flex flex-wrap items-center gap-3 py-3">
                 <div className="min-w-0 flex-1 basis-40">
@@ -406,9 +407,7 @@ function PresentToSources({ org, namespace, subject }: { org: string; namespace:
                     state={row.presenter_state === "presenting" ? "success" : "neutral"}
                     size="sm"
                   />
-                  {presenterProgress(row) && (
-                    <p className="m-0 mt-1 text-sm text-text-muted">{presenterProgress(row)}</p>
-                  )}
+                  {progress && <p className="m-0 mt-1 text-sm text-text-muted">{progress}</p>}
                 </div>
                 <BusyButton
                   type={joined ? "danger" : "secondary"}

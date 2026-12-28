@@ -242,6 +242,7 @@ from server.knowledge.domain.item_links import ExtractorCount
 from server.knowledge.domain.kinds import github, github_boards
 from server.knowledge.domain.kinds import linear as linear_kind
 from server.knowledge.domain.kinds import notion as notion_kind
+from server.knowledge.domain.kinds.base import LISTING_CADENCE
 from server.knowledge.domain.kinds.slack import AUDIENCE_ATTESTATION
 from server.knowledge.domain.legal_holds import hold_label
 from server.knowledge.domain.mcp_identity import ResourceIdentity
@@ -3307,8 +3308,8 @@ async def _add_admitted(
             options[notion_kind.UNSHARE_BOUND.key], notion_kind.unshare_turn_floor_s(), 0
         )
     _require_access_options(kind, input.access, options)
-    if notion_kind.LISTING_CADENCE.key in options:
-        _require_cadence_added(options[notion_kind.LISTING_CADENCE.key])
+    if LISTING_CADENCE.key in options:
+        _require_cadence_added(options[LISTING_CADENCE.key])
     budget = await _added_rate_budget(input, kind)
     if input.discover_org_wide:
         await _require_discovery(input.org, input.namespace, dry_run=input.dry_run)
@@ -4512,8 +4513,8 @@ async def _require_kind_options_settable(
             max(pages, last.listed),
         )
     _require_access_options(src.kind, src.access, sent)
-    if notion_kind.LISTING_CADENCE.key in sent:
-        await _require_cadence_settable(src, options[notion_kind.LISTING_CADENCE.key])
+    if LISTING_CADENCE.key in sent:
+        await _require_cadence_settable(src, options[LISTING_CADENCE.key])
     # The items a change writes are gated in `_update_plan`, after it builds them.
     await source_gates.require_fleet(source_gates.gate_of(src.kind, src.items, sent, src.config))
     if src.kind == "github" and sent.get(github.BOARD_RULES.key):
@@ -4545,7 +4546,7 @@ def _require_cadence_added(cadence_s: int) -> None:
     from server.knowledge.app import observed_listing  # it imports this module
 
     observed_listing.cadence_check(
-        cadence_s, presenters=0, items=0, rate_rps=notion_client.DOCUMENTED.rps
+        cadence_s, presenters=0, requests=0, rate_rps=notion_client.DOCUMENTED.rps
     )
 
 

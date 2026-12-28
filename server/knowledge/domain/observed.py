@@ -25,7 +25,7 @@ from typing import Final, Protocol
 
 from server.knowledge.domain import document_access
 from server.knowledge.domain.kinds import ListedItem, NativeDocument
-from server.knowledge.domain.kinds.notion import SINGLE_PRESENTER_OFFER
+from server.knowledge.domain.kinds.base import SINGLE_PRESENTER_OFFER
 from server.knowledge.domain.sources import KnowledgeSource
 
 # The migration that adds `loom.knowledge_source_presenters`: `knowledge.source.add`
@@ -146,11 +146,13 @@ class ListingAdapter[C](Protocol):
 @dataclass(frozen=True, slots=True)
 class ListedAddress:
     """One address the source's current listings hold: the presenters whose listing holds
-    it, sorted, its latest edit any of them listed (None when none gave one), and the
-    presenter who listed it first, through whom a new revision is fetched."""
+    it, sorted, and their set's id (`presenter_set_id`), its latest edit any of them
+    listed (None when none gave one), and the presenter who listed it first, through whom
+    a new revision is fetched."""
 
     address: str
     presenters: tuple[str, ...]
+    set_id: str
     edited_at: datetime | None
     first: str
 
@@ -182,53 +184,39 @@ _DAY_S: Final = 86_400
 
 
 def listing_requests(items: int, page_size: int) -> int:
-    """The requests one complete listing of `items` items takes at `page_size` a request:
-    one at least, an empty listing's."""
+    """The requests a listing of `items` items takes at `page_size` a request, as a source
+    no presenter has listed yet is estimated: one at least, an empty listing's."""
     return max(1, ceil(max(items, 0) / max(page_size, 1)))
 
 
-def smallest_cadence_s(
-    *, presenters: int, items: int, page_size: int, rate_rps: float, floor_s: int
-) -> int:
+def smallest_cadence_s(*, presenters: int, requests: int, rate_rps: float, floor_s: int) -> int:
     """The smallest cadence, in whole minutes and `floor_s` at least, at which a source can
-    list `presenters` presenters each listing `items` items, at `rate_rps` requests a
-    second on each presenter's own credential: each listing within LISTING_RATE_SHARE of
-    its credential's rate, and every listing, LISTINGS_AT_ONCE at a time, within one
-    cadence."""
-    requests = listing_requests(items, page_size)
+    list `presenters` presenters each taking `requests` requests a listing, at `rate_rps`
+    requests a second on each presenter's own credential: each listing within
+    LISTING_RATE_SHARE of its credential's rate, and every listing, LISTINGS_AT_ONCE at a
+    time, within one cadence."""
+    requests = max(requests, 1)
     own = requests / (rate_rps * LISTING_RATE_SHARE)
     every = max(presenters, 0) * requests / (rate_rps * LISTINGS_AT_ONCE)
     return max(floor_s, ceil(max(own, every) / 60) * 60)
 
 
-def requests_per_day(*, presenters: int, items: int, page_size: int, cadence_s: int) -> int:
-    """The listing requests a day `presenters` presenters each listing `items` items take
-    at `cadence_s`."""
-    per_listing = listing_requests(items, page_size)
-    return ceil(max(presenters, 0) * per_listing * _DAY_S / max(cadence_s, 1))
+def requests_per_day(*, presenters: int, requests: int, cadence_s: int) -> int:
+    """The listing requests a day `presenters` presenters each taking `requests` requests a
+    listing send at `cadence_s`."""
+    return ceil(max(presenters, 0) * max(requests, 1) * _DAY_S / max(cadence_s, 1))
 
 
 def admitted(
-    *,
-    presenting: int,
-    waiting: int,
-    cadence_s: int,
-    items: int,
-    page_size: int,
-    rate_rps: float,
-    floor_s: int,
+    *, presenting: int, waiting: int, cadence_s: int, requests: int, rate_rps: float, floor_s: int
 ) -> int:
     """How many of `waiting` presenters, in the order they presented, the source can list
-    at `cadence_s` beside the `presenting` ones: the most whose total still fits
-    (`smallest_cadence_s`)."""
+    at `cadence_s` beside the `presenting` ones, each taking `requests` requests a listing:
+    the most whose total still fits (`smallest_cadence_s`)."""
     fits = 0
     for n in range(1, max(waiting, 0) + 1):
         need = smallest_cadence_s(
-            presenters=presenting + n,
-            items=items,
-            page_size=page_size,
-            rate_rps=rate_rps,
-            floor_s=floor_s,
+            presenters=presenting + n, requests=requests, rate_rps=rate_rps, floor_s=floor_s
         )
         if need > cadence_s:
             break

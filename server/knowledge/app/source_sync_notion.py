@@ -579,11 +579,18 @@ class PageRead:
 
 
 async def read_blocks(
-    token: Credential, page_id: str, *, layout: frozenset[str] = frozenset()
+    token: Credential,
+    page_id: str,
+    *,
+    layout: frozenset[str] = frozenset(),
+    synced_copies: bool = True,
 ) -> PageRead:
     """Read one page's blocks and convert them (`convert.page_markdown_spans` with
-    `layout`); the client's errors raise."""
-    blocks = await notion.page_blocks(token, page_id, max_requests=MAX_BLOCK_REQUESTS)
+    `layout`); without `synced_copies` every synced copy is left out unread
+    (`notion.page_blocks`). The client's errors raise."""
+    blocks = await notion.page_blocks(
+        token, page_id, max_requests=MAX_BLOCK_REQUESTS, synced_copies=synced_copies
+    )
     return PageRead(blocks, *convert.page_markdown_spans(blocks, layout=layout))
 
 

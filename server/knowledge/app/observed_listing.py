@@ -5,33 +5,40 @@ current listing holds it.
 
 A pass runs as the source's sync turn, with no request auth. It first admits the waiting
 presenters the source's rate can list at its cadence, in the order they presented
-(`observed.admitted`). Then it lists each presenter that is due: one whose first listing
+(`observed.admitted`), the rate checked against the requests each presenter's last
+complete listing sent. Then it lists each presenter that is due: one whose first listing
 has not completed at once, every other one a cadence after their last listing. Before a
 presenter's listing it reads the person's own standing (`presenters.still_presents`): one
 who is deactivated or no longer reads the collection is set `stopped` and their account
 makes no request; a failed read skips them for the pass and leaves their row, so their
-last listing ages past the bound. A listing runs through the presenter's own connected
-account (`connected_accounts.presenter_access`) in an upstream draw scope keyed by their
-connection, so every request counts against their own credential. It writes its rows a
-page at a time under a new pass id and moves the presenter's `complete_pass` to it only
-once it completes; a listing that fails, or one that lists nothing where the last one
-listed items, sets `listing_failed_at` and leaves the last complete one standing. For a
-kind whose listing is not a complete enumeration, an item the last listing held and this
-one lacks stays in the presenter's listing while a lookup through their account still
-opens it; a lookup that fails fails the listing.
+last listing ages past the bound. Every other presenter whose current listing counts
+toward an item's set is checked the same way in the same pass, so a person who left
+while their listing was not due counts toward no set from that pass on. A listing runs
+through the presenter's own connected account (`connected_accounts.presenter_access`) in
+an upstream draw scope keyed by their connection, so every request counts against their
+own credential, and the requests it drew are the ones counted. It writes its rows a page
+at a time under a new pass id and moves the presenter's `complete_pass` to it only once
+it completes; a listing that fails, or one that lists nothing where the last one listed
+items, sets `listing_failed_at` and leaves the last complete one standing. For a kind
+whose listing is not a complete enumeration, an item the last listing held and this one
+lacks stays in the presenter's listing while a lookup through their account still opens
+it; a lookup that fails fails the listing. Once the pointers moved, every listing no
+presenter row names that began before the pass is deleted (`store.delete_superseded`).
 
 Then the source's current listings are read back whole, grouped by address, in one
 streamed statement (`store.current_addresses`), and stored a step at a time. An item only
 one presenter lists, or one the kind reports private to one person, is held back unstored
 unless the source offers the single-presenter opt-in and that presenter took it. Every
-other item's presenter set is interned (`store.write_sets`) before any copy names it, a
-stored copy's list is rewritten with no embedding only when its set changed, and a new
-revision is fetched once, through the first presenter that listed it, and written as the
-kind's sync writes it. An item no current listing holds, or one held back, is retired:
-every copy once nobody presents. A listing that omits every item its presenter listed
-before fails and stays out of the current listings, so it retires nothing. The presenter
-rows are written under the namespace's sources lease, each only when no present or stop
-wrote it since the pass read it, so a person's own act always wins.
+other item's presenter set is interned (`store.write_sets`) before any copy names it. A
+stored copy's list is brought to its set with no embedding, written only when it changed;
+a copy whose revision changed takes only what its stored list and its set both admit
+until its fetch writes the set. A new revision is fetched once, through the first
+presenter that listed it, and written as the kind's sync writes it. An item no current
+listing holds, or one held back, is retired: every copy once nobody presents. A listing
+of nothing where the last one listed items fails and stays out of the current listings,
+so it retires nothing. The presenter rows are written under the namespace's sources
+lease, each only when no present or stop wrote it since the pass read it, so a person's
+own act always wins.
 """
 
 from __future__ import annotations
@@ -41,15 +48,16 @@ import logging
 import time
 import uuid
 from collections import Counter
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any, Final
 
 from server.clients import notion, upstream_draw
 from server.clients._checked_access import CheckedAccess
+from server.core.background import bounded_gather
 from server.core.ch import sequential_reads
 from server.core.datetimes import parse_iso_aware, utc_now
 from server.core.error_summary import error_summary
@@ -70,6 +78,7 @@ from server.knowledge.app.sources import sources_lease
 from server.knowledge.domain import access_list, failures, observed
 from server.knowledge.domain.kinds import ListedItem, NativeDocument
 from server.knowledge.domain.kinds import notion as notion_kind
+from server.knowledge.domain.kinds.base import LISTING_CADENCE
 from server.knowledge.domain.sources import (
     KnowledgeSource,
     has_home,
@@ -94,6 +103,8 @@ ADDRESSES_PER_READ: Final = 1_000  # not a setting: a bound on one read's size
 ITEMS_PER_STEP: Final = 1_000  # not a setting: a bound on one step's statements
 # The items the page store's search answers a request: its largest page.
 PAGE_STORE_PAGE_SIZE: Final = 100  # not a setting: the store's own bound
+# Standings one pass reads at once for the presenters whose listing is not due.
+STANDINGS_AT_ONCE: Final = 8  # not a setting: bounds the directory reads one pass has in flight
 # The key of a turn's counts in the source's sync state: how its presenters' turns ended
 # and the listing requests they took.
 KIND_STATE: Final = "observed_listing"
@@ -125,8 +136,8 @@ def cadence_ceiling_s() -> int:
 def stated_cadence_s(src: KnowledgeSource) -> int:
     """The cadence the source's options state (`listing_cadence_s`), else the kind's
     default."""
-    stated = src.kind_options.get(notion_kind.LISTING_CADENCE.key)
-    return int(stated) if isinstance(stated, int) else int(notion_kind.LISTING_CADENCE.default)
+    stated = src.kind_options.get(LISTING_CADENCE.key)
+    return int(stated) if isinstance(stated, int) else int(LISTING_CADENCE.default)
 
 
 def cadence_of(src: KnowledgeSource) -> int:
@@ -213,11 +224,6 @@ def _due(row: store.PresenterRow, cadence_s: int, now: datetime) -> bool:
     return (now - max(tried)).total_seconds() >= cadence_s
 
 
-def first_listing(row: store.PresenterRow) -> bool:
-    """Whether `row` waits for its first complete listing since the person presented."""
-    return row.state == observed.PresenterState.PRESENTING and not row.complete_pass
-
-
 class _Ended(StrEnum):
     """How a pass ended one presenter's turn."""
 
@@ -229,8 +235,8 @@ class _Ended(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class _Turn:
-    """One presenter's turn in a pass: how it ended, the requests it took, and for a
-    complete listing its pass id and start."""
+    """One presenter's turn in a pass: how it ended, the upstream requests it drew, and
+    for a complete listing its pass id and start."""
 
     ended: _Ended
     requests: int = 0
@@ -241,23 +247,25 @@ class _Turn:
 @dataclass
 class _Pass:
     """One pass of one observed source: its presenter rows by person as last read or
-    written, the accounts its listings opened (None: one that did not open), and what it
-    counted."""
+    written, each standing it read (`presenters.still_presents`), the accounts its
+    listings opened (None: one that did not open), and what it counted."""
 
     src: KnowledgeSource
     adapter: observed.ListingAdapter[CheckedAccess]
     run: sync.Pass
     result: sync.TurnResult
     rows: dict[str, store.PresenterRow]
+    standing: dict[str, bool | None] = field(default_factory=dict)
     accesses: dict[str, CheckedAccess | None] = field(default_factory=dict)
     ended: Counter[str] = field(default_factory=Counter)
     requests: int = 0
 
 
 @contextmanager
-def _presenter_scope(p: _Pass, row: store.PresenterRow) -> Iterator[None]:
+def _presenter_scope(p: _Pass, row: store.PresenterRow) -> Iterator[upstream_draw.DrawScope]:
     """The upstream draw scope of a presenter's requests: their own connection's budget,
-    at the source's declared rate, waiting until the pass's end."""
+    at the source's declared rate, waiting until the pass's end. It counts the requests
+    drawn in it (`DrawScope.drawn`)."""
     with upstream_draw.scope(
         p.src.org,
         "sync",
@@ -269,8 +277,8 @@ def _presenter_scope(p: _Pass, row: store.PresenterRow) -> Iterator[None]:
         declared=source_draw.declared_of(p.src),
         deadline=sync._pass_end(p.run),
         max_wait_s=source_draw.SYNC_MAX_WAIT_S,
-    ):
-        yield
+    ) as drawing:
+        yield drawing
 
 
 async def _access(p: _Pass, row: store.PresenterRow) -> CheckedAccess | None:
@@ -309,14 +317,17 @@ async def run_pass(src: KnowledgeSource, run: sync.Pass, result: sync.TurnResult
     rows = {r.person: r for r in await store.source_rows(src.org, src.source_id)}
     p = _Pass(src, adapter, run, result, rows)
     copies = await sync.stored_copies_with_room(src, result)
-    items = _largest_listing(rows.values(), len(result.copies or ()))
+    recorded = max(
+        (r.listing_requests for r in rows.values() if observed.joined(r.state)), default=0
+    )
+    requests = _requests_each(recorded, len(result.copies or ()), adapter.page_size)
     cadence = cadence_of(src)
-    now = utc_now()
-    changed = _admitted(p, items, cadence)
+    started = utc_now()
+    changed = _admitted(p, requests, cadence)
     due = [
         r
         for r in sorted(p.rows.values(), key=lambda r: (bool(r.complete_pass), r.person))
-        if r.state == observed.PresenterState.PRESENTING and _due(r, cadence, now)
+        if r.state == observed.PresenterState.PRESENTING and _due(r, cadence, started)
     ]
     turns = await _listed(p, due)
     for person, t in turns.items():
@@ -324,7 +335,9 @@ async def run_pass(src: KnowledgeSource, run: sync.Pass, result: sync.TurnResult
         p.requests += t.requests
         if (row := _after(p.rows[person], t)) is not None:
             changed[person] = row
+    changed |= await _stopped_while_listed(p, turns)
     await _write_rows(p, changed)
+    await _delete_superseded(p, started)
     if (counts := await _store_current(p, copies)) is not None:
         await _write_rows(p, _counted(p, counts))
     result.kind_state[KIND_STATE] = {
@@ -334,15 +347,18 @@ async def run_pass(src: KnowledgeSource, run: sync.Pass, result: sync.TurnResult
     _record(p)
 
 
-def _largest_listing(rows: Iterable[store.PresenterRow], stored: int) -> int:
-    """The items one presenter's listing is taken to hold for the source's rate: the most
-    any presenter's last counted listing held, the source's stored items at least."""
-    return max([stored, *(r.readable_count + r.held_back_count for r in rows)])
+def _requests_each(recorded: int, stored: int, page_size: int = PAGE_STORE_PAGE_SIZE) -> int:
+    """The upstream requests each listing of a source is taken to send for its rate: the
+    most any presenting or waiting person's last complete listing sent (`recorded`), and
+    at least what listing its `stored` items takes at `page_size`, all a source no
+    presenter has listed yet has to go on."""
+    return max(recorded, observed.listing_requests(stored, page_size))
 
 
-def _admitted(p: _Pass, items: int, cadence: int) -> dict[str, store.PresenterRow]:
-    """The waiting rows the source's rate can now list beside the presenting ones, in the
-    order they presented, each as it is written `presenting`."""
+def _admitted(p: _Pass, requests: int, cadence: int) -> dict[str, store.PresenterRow]:
+    """The waiting rows the source's rate can now list beside the presenting ones, each
+    listing taking `requests` requests, in the order they presented, each as it is
+    written `presenting`."""
     presenting = sum(r.state == observed.PresenterState.PRESENTING for r in p.rows.values())
     waiting = sorted(
         (r for r in p.rows.values() if r.state == observed.PresenterState.WAITING),
@@ -352,8 +368,7 @@ def _admitted(p: _Pass, items: int, cadence: int) -> dict[str, store.PresenterRo
         presenting=presenting,
         waiting=len(waiting),
         cadence_s=cadence,
-        items=items,
-        page_size=p.adapter.page_size,
+        requests=requests,
         rate_rps=_rate_rps(p.src),
         floor_s=cadence_floor_s(),
     )
@@ -388,7 +403,7 @@ async def _listed(p: _Pass, due: Sequence[store.PresenterRow]) -> dict[str, _Tur
 
 async def _presenter_turn(p: _Pass, row: store.PresenterRow) -> _Turn:
     """One presenter's turn: their standing, then their listing."""
-    standing = await presenters.still_presents(p.src, row)
+    standing = p.standing[row.person] = await presenters.still_presents(p.src, row)
     if standing is None:
         return _Turn(_Ended.SKIPPED)
     if not standing:
@@ -398,22 +413,48 @@ async def _presenter_turn(p: _Pass, row: store.PresenterRow) -> _Turn:
         return _Turn(_Ended.FAILED)
     pass_id = uuid.uuid4().hex
     started = utc_now()
-    try:
-        with _presenter_scope(p, row):
+    with _presenter_scope(p, row) as drawing:
+        try:
             items = await _list(p, row, access, pass_id, started)
-            looked_up = 0
             if not p.adapter.complete_enumeration and row.complete_pass:
-                kept, looked_up = await _still_open(p, row, access, pass_id, started)
-                items += kept
-    except Exception as e:  # noqa: BLE001 — one presenter's listing must not stop the others
-        log.info("observed listing: a presenter's listing failed: %s", error_summary(e))
-        return _Turn(_Ended.FAILED, requests=1)
-    requests = observed.listing_requests(items, p.adapter.page_size) + looked_up
+                items += await _still_open(p, row, access, pass_id, started)
+        except Exception as e:  # noqa: BLE001 — one presenter's listing must not stop the others
+            log.info("observed listing: a presenter's listing failed: %s", error_summary(e))
+            return _Turn(_Ended.FAILED, requests=drawing.drawn)
     if items == 0 and row.readable_count + row.held_back_count > 0:
         # A listing of nothing where the last one listed items is taken for a failure:
         # it retires nothing, and the last complete listing ages past the bound.
-        return _Turn(_Ended.FAILED, requests=requests)
-    return _Turn(_Ended.LISTED, requests, pass_id, started)
+        return _Turn(_Ended.FAILED, requests=drawing.drawn)
+    return _Turn(_Ended.LISTED, drawing.drawn, pass_id, started)
+
+
+async def _stopped_while_listed(
+    p: _Pass, turns: Mapping[str, _Turn]
+) -> dict[str, store.PresenterRow]:
+    """Every presenting person whose current listing counts toward an item's set and who
+    took no turn this pass, their standing read as a due presenter's is
+    (`presenters.still_presents`), STANDINGS_AT_ONCE at a time: the rows of those who no
+    longer present, as they are written `stopped`. A read that fails leaves the row, as
+    it does for a due presenter."""
+    rest = [
+        r
+        for r in p.rows.values()
+        if r.state == observed.PresenterState.PRESENTING
+        and r.complete_pass
+        and r.person not in turns
+    ]
+    found = await bounded_gather(
+        STANDINGS_AT_ONCE, [presenters.still_presents(p.src, r) for r in rest]
+    )
+    stopped: dict[str, store.PresenterRow] = {}
+    for row, standing in zip(rest, found, strict=True):
+        p.standing[row.person] = standing
+        if standing is False:
+            p.ended[_Ended.STOPPED] += 1
+            stopped[row.person] = dataclasses.replace(
+                row, state=observed.PresenterState.STOPPED.value
+            )
+    return stopped
 
 
 def _listing_row(
@@ -450,12 +491,12 @@ async def _list(
 
 async def _still_open(
     p: _Pass, row: store.PresenterRow, access: CheckedAccess, pass_id: str, started: datetime
-) -> tuple[int, int]:
+) -> int:
     """For a kind whose listing is not a complete enumeration: each item the presenter's
     last complete listing held and this one lacks, written into this one while a lookup
-    through their account still opens it. (items kept, lookups sent); a lookup that fails
-    raises, which fails the listing."""
-    kept = looked = 0
+    through their account still opens it; the items kept. A lookup that fails raises,
+    which fails the listing."""
+    kept = 0
     after = ""
     while True:
         dropped = await store.dropped_addresses(
@@ -467,15 +508,15 @@ async def _still_open(
             after=after,
             limit=ADDRESSES_PER_READ,
         )
-        page: list[store.ListingRow] = []
-        for address in dropped:
-            looked += 1
-            if await p.adapter.lookup(access, address):
-                page.append(_listing_row(p, row, pass_id, ListedItem(address, None), started))
+        page = [
+            _listing_row(p, row, pass_id, ListedItem(address, None), started)
+            for address in dropped
+            if await p.adapter.lookup(access, address)
+        ]
         await store.write_listing(page)
         kept += len(page)
         if len(dropped) < ADDRESSES_PER_READ:
-            return kept, looked
+            return kept
         after = dropped[-1]
 
 
@@ -490,6 +531,7 @@ def _after(row: store.PresenterRow, t: _Turn) -> store.PresenterRow | None:
             first_listing_state=observed.FirstListingState.COMPLETE.value,
             complete_pass=t.pass_id,
             last_complete_listing_at=t.started,
+            listing_requests=t.requests,
         )
     if t.ended == _Ended.FAILED:
         first = row.first_listing_state
@@ -518,6 +560,16 @@ async def _write_rows(p: _Pass, changed: Mapping[str, store.PresenterRow]) -> No
         await store.write(rows)
     # The rows as they stand now: the pass goes on from what a present or a stop wrote.
     p.rows = stored | {r.person: r for r in rows}
+
+
+async def _delete_superseded(p: _Pass, started: datetime) -> None:
+    """Delete the source's listings no presenter row names that began before the pass
+    `started` (`store.delete_superseded`), once its pointers moved: the listing rows hold
+    each presenter's current listing, and this pass's own until the next one."""
+    try:
+        await store.delete_superseded(p.src.org, p.src.source_id, before=started)
+    except Exception as e:  # noqa: BLE001 — the next pass, else the TTL, deletes what this one left
+        log.info("observed listing: superseded listings were not deleted: %s", error_summary(e))
 
 
 @dataclass
@@ -591,32 +643,38 @@ async def _store_page(
     listed: dict[str, str],
 ) -> bool:
     """Store one page of the current listings' items that are not held back: intern their
-    sets, rewrite the lists of unchanged copies whose set changed, then fetch the rest.
-    Each stored item joins `listed` (item id -> stored address). False when the turn must
-    stop listing."""
+    sets, bring each stored copy's list to its set, then fetch the new revisions. A copy
+    whose revision changed takes only what its stored list and its set both admit
+    (`access_list.common`: its set while that did not change, nobody while it did) until
+    its fetch writes the set, so a fetch that waits or is given up leaves no presenter
+    who lost the item reading it. Each stored item joins `listed` (item id -> stored
+    address). False when the turn must stop listing."""
     if not kept:
         return True
-    sets = {observed.presenter_set_id(a.presenters): a.presenters for a in kept}
+    sets = {a.set_id: a.presenters for a in kept}
     known = await store.known_sets(p.src.org, p.src.mirror, sets.keys())
     await store.write_sets(
         p.src.org, p.src.mirror, {k: v for k, v in sets.items() if k not in known}, at=utc_now()
     )
-    unchanged: list[dict[str, str]] = []
+    held: list[dict[str, str]] = []
     targets: dict[str, access_list.AccessList] = {}
+    behind: set[str] = set()
     fetched: list[tuple[observed.ListedAddress, str, access_list.AccessList]] = []
     for a in kept:
         uri = stored_uri(p.src, a.address)
-        target = access_list.AccessList(presenters=observed.presenter_set_id(a.presenters))
+        target = access_list.AccessList(presenters=a.set_id)
         copy = by_uri.get(uri)
-        if copy is not None:
-            listed[copy["file_id"]] = uri
-        if copy is not None and not _revision_changed(copy, a):
-            unchanged.append(copy)
-            targets[uri] = target
-        else:
+        if copy is None:
+            fetched.append((a, uri, target))
+            continue
+        listed[copy["file_id"]] = uri
+        held.append(copy)
+        targets[uri] = target
+        if _revision_changed(copy, a):
+            behind.add(uri)
             fetched.append((a, uri, target))
     unwritten = await mirror_turn.refresh_lists(
-        p.src, unchanged, lambda c: targets.get(c["source_uri"])
+        p.src, held, lambda c: targets.get(c["source_uri"]), lambda c: c["source_uri"] in behind
     )
     if unwritten:
         mirror_turn.note(p.result, mirror_turn.unwritten_note(unwritten))
@@ -680,16 +738,15 @@ async def _fetcher(
 ) -> tuple[store.PresenterRow, CheckedAccess] | None:
     """The presenter a new revision of `a` is fetched through, with their open account:
     the first that listed it, else the next whose account this pass opened; the first is
-    opened when none was, once their standing reads. None when none opens."""
+    opened when none was, once this pass read their standing as presenting. None when
+    none opens."""
     order = [a.first, *(person for person in a.presenters if person != a.first)]
     for person in order:
-        if (access := p.accesses.get(person)) is not None:
-            return p.rows[person], access
+        access, row = p.accesses.get(person), p.rows.get(person)
+        if access is not None and row is not None:
+            return row, access
     row = p.rows.get(a.first)
-    if row is None or a.first in p.accesses:
-        return None
-    if not await presenters.still_presents(p.src, row):
-        p.accesses[a.first] = None
+    if row is None or a.first in p.accesses or not p.standing.get(a.first):
         return None
     access = await _access(p, row)
     return (row, access) if access is not None else None
@@ -746,31 +803,38 @@ class Summary:
     listing_requests_per_day: int
 
 
-def summary_of(
-    src: KnowledgeSource, rows: Sequence[store.PresenterRow], items: int, now: datetime
-) -> Summary:
-    """`src`'s `Summary` from its presenter rows and its stored items."""
-    presenting = [r for r in rows if r.state == observed.PresenterState.PRESENTING]
-    waiting = sum(r.state == observed.PresenterState.WAITING for r in rows)
-    items = _largest_listing(rows, items)
+def summary_of(src: KnowledgeSource, found: store.Tally, stored: int) -> Summary:
+    """`src`'s `Summary` from its presenter rows' tally and its stored items."""
+    requests = _requests_each(found.listing_requests, stored)
     cadence = cadence_of(src)
-    page_size = PAGE_STORE_PAGE_SIZE
     return Summary(
-        presenters=len(presenting),
-        stale=sum(not observed.fresh(r, listing_bound_s(), now) for r in presenting),
-        waiting=waiting,
-        in_progress=sum(first_listing(r) for r in presenting),
+        presenters=found.presenting,
+        stale=found.presenting - found.fresh,
+        waiting=found.waiting,
+        in_progress=found.in_progress,
         cadence_s=cadence,
         smallest_cadence_s=observed.smallest_cadence_s(
-            presenters=len(presenting) + waiting,
-            items=items,
-            page_size=page_size,
+            presenters=found.presenting + found.waiting,
+            requests=requests,
             rate_rps=_rate_rps(src),
             floor_s=cadence_floor_s(),
         ),
         listing_requests_per_day=observed.requests_per_day(
-            presenters=len(presenting), items=items, page_size=page_size, cadence_s=cadence
+            presenters=found.presenting, requests=requests, cadence_s=cadence
         ),
+    )
+
+
+async def _tally(src: KnowledgeSource, *, besides: str = "") -> store.Tally:
+    """`src`'s presenter rows counted now, `besides`'s left out, a complete listing fresh
+    within the listing bound (`store.tally`)."""
+    now = utc_now()
+    return await store.tally(
+        src.org,
+        src.source_id,
+        fresh_from=now - timedelta(seconds=listing_bound_s()),
+        now=now,
+        besides=besides,
     )
 
 
@@ -782,15 +846,14 @@ async def _stored_items(src: KnowledgeSource) -> int:
 
 async def summary(src: KnowledgeSource) -> Summary:
     """The observed `src`'s `Summary`, from its presenter rows and stored items now."""
-    rows = await store.source_rows(src.org, src.source_id)
-    return summary_of(src, rows, await _stored_items(src), utc_now())
+    return summary_of(src, await _tally(src), await _stored_items(src))
 
 
 @dataclass(frozen=True, slots=True)
 class Waiting:
     """The people waiting to be listed on an observed source: when the first of them
     presented, and the smallest cadence that lists every presenter and every one of
-    them."""
+    them, which can exceed the largest a source may set (`cadence_ceiling_s`)."""
 
     since: datetime
     smallest_cadence_s: int
@@ -799,28 +862,25 @@ class Waiting:
 async def waiting(src: KnowledgeSource) -> Waiting | None:
     """The observed `src`'s `Waiting`, from its presenter rows and stored items now; None
     while nobody waits."""
-    rows = await store.source_rows(src.org, src.source_id)
-    since = [r.consented_at for r in rows if r.state == observed.PresenterState.WAITING]
-    if not since:
+    found = await _tally(src)
+    if found.waiting_since is None:
         return None
-    found = summary_of(src, rows, await _stored_items(src), utc_now())
-    return Waiting(min(since), found.smallest_cadence_s)
+    summed = summary_of(src, found, await _stored_items(src))
+    return Waiting(found.waiting_since, summed.smallest_cadence_s)
 
 
 async def join_state(src: KnowledgeSource, besides: str) -> observed.PresenterState:
     """The state a new present to `src` starts in: presenting while the source's rate can
     list one more presenter at its cadence and nobody waits ahead of them, else waiting.
     Read under the namespace's sources lease, beside every other present."""
-    rows = [r for r in await store.source_rows(src.org, src.source_id) if r.person != besides]
-    if any(r.state == observed.PresenterState.WAITING for r in rows):
+    found = await _tally(src, besides=besides)
+    if found.waiting:
         return observed.PresenterState.WAITING
-    presenting = sum(r.state == observed.PresenterState.PRESENTING for r in rows)
     fits = observed.admitted(
-        presenting=presenting,
+        presenting=found.presenting,
         waiting=1,
         cadence_s=cadence_of(src),
-        items=_largest_listing(rows, await _stored_items(src)),
-        page_size=PAGE_STORE_PAGE_SIZE,
+        requests=_requests_each(found.listing_requests, await _stored_items(src)),
         rate_rps=_rate_rps(src),
         floor_s=cadence_floor_s(),
     )
@@ -829,21 +889,21 @@ async def join_state(src: KnowledgeSource, besides: str) -> observed.PresenterSt
 
 async def require_cadence(src: KnowledgeSource, cadence_s: int) -> None:
     """Refuse a cadence the observed `src` cannot list its presenters at, waiting ones
-    included, each listing as many items as its largest listing or its stored items
-    (`cadence_check`)."""
-    rows = await store.source_rows(src.org, src.source_id)
+    included, each listing sending as many requests as the largest listing sent, or its
+    stored items take (`cadence_check`)."""
+    found = await _tally(src)
     cadence_check(
         cadence_s,
-        presenters=sum(observed.joined(r.state) for r in rows),
-        items=_largest_listing(rows, await _stored_items(src)),
+        presenters=found.presenting + found.waiting,
+        requests=_requests_each(found.listing_requests, await _stored_items(src)),
         rate_rps=_rate_rps(src),
     )
 
 
-def cadence_check(cadence_s: int, *, presenters: int, items: int, rate_rps: float) -> None:
-    """Refuse a cadence of an observed source with `presenters` presenters each listing
-    `items` items at `rate_rps` requests a second on their own accounts: 422
-    `cadence_unmeetable` naming the smallest it meets (`source_draw.cadence_refusal`)
+def cadence_check(cadence_s: int, *, presenters: int, requests: int, rate_rps: float) -> None:
+    """Refuse a cadence of an observed source with `presenters` presenters each sending
+    `requests` requests a listing at `rate_rps` requests a second on their own accounts:
+    422 `cadence_unmeetable` naming the smallest it meets (`source_draw.cadence_refusal`)
     below the smallest its rate holds (`observed.smallest_cadence_s`) or a pass's
     interval; 422 BAD_CONFIG `kind_options`, as every other kind option refusal, above
     half the listing bound, past which each listing would stop admitting its presenter
@@ -858,18 +918,14 @@ def cadence_check(cadence_s: int, *, presenters: int, items: int, rate_rps: floa
         )
     floor = cadence_floor_s()
     smallest = observed.smallest_cadence_s(
-        presenters=presenters,
-        items=items,
-        page_size=PAGE_STORE_PAGE_SIZE,
-        rate_rps=rate_rps,
-        floor_s=floor,
+        presenters=presenters, requests=requests, rate_rps=rate_rps, floor_s=floor
     )
     if cadence_s >= smallest:
         return
     if smallest > floor:
         why = (
-            f"{presenters:,} presenters listing {items:,} items each must fit the rate "
-            "budget of each presenter's own account"
+            f"{presenters:,} presenters each sending {requests:,} requests a listing must fit "
+            "the rate budget of each presenter's own account"
         )
         raise source_draw.cadence_refusal(smallest, f"listing_cadence_s: {why}", binds="rate")
     why = "a listing runs in a sync pass (knowledge_source_sync_interval_seconds)"
@@ -937,6 +993,7 @@ __all__ = [
     "KIND_STATE",
     "LISTING_ROWS_PER_WRITE",
     "PAGE_STORE_PAGE_SIZE",
+    "STANDINGS_AT_ONCE",
     "PageStoreListing",
     "Summary",
     "Waiting",
@@ -945,7 +1002,6 @@ __all__ = [
     "cadence_check",
     "cadence_floor_s",
     "cadence_of",
-    "first_listing",
     "join_state",
     "listing_bound_s",
     "publish",

@@ -284,7 +284,8 @@ async def _presenters(ch: RecordingCH, _c: dict[str, Any]) -> None:
 async def _listing(ch: RecordingCH, _c: dict[str, Any]) -> None:
     """An observed source's listing pass: the source's presenter rows, a listing's rows
     written, the current listings read grouped by address, a listing's dropped
-    addresses, and the presenter sets read and written under the mirror."""
+    addresses, the presenter sets read and written under the mirror, the presenter rows'
+    tally, and the superseded listings read and deleted."""
     await presenters.source_rows(ORG, _SOURCE, ch=ch)
     listed = presenters.ListingRow(
         ORG, NS, _SOURCE, "reader@example.com", "pass-1", "https://example.com/p", _DATED, _DATED
@@ -306,6 +307,8 @@ async def _listing(ch: RecordingCH, _c: dict[str, Any]) -> None:
     )
     await presenters.known_sets(ORG, _MIRROR, ["0" * 32], ch=ch)
     await presenters.write_sets(ORG, _MIRROR, {"0" * 32: ["reader@example.com"]}, at=_DATED, ch=ch)
+    await presenters.tally(ORG, _SOURCE, fresh_from=_DATED, now=_DATED, besides="x", ch=ch)
+    await presenters.delete_superseded(ORG, _SOURCE, before=_DATED, ch=ch)
 
 
 def cases() -> list[Case]:
@@ -318,7 +321,13 @@ def cases() -> list[Case]:
             {"storage_authority": ("clickhouse",)},
             rows=rows_by_substring({"SELECT count() AS n": [{"n": 0}]}),
         ),
-        Case("observed_listing_statements", presenters.__name__, _listing, {}),
+        Case(
+            "observed_listing_statements",
+            presenters.__name__,
+            _listing,
+            {},
+            rows=rows_by_substring({"SELECT DISTINCT pass_id": [{"pass_id": "pass-0"}]}),
+        ),
         Case("item_link_owned_ends", item_links.__name__, _owned_ends, {}),
         Case(
             "item_link_reads",

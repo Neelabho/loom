@@ -64,6 +64,8 @@ from server.knowledge.domain.discussion import Participant, Turn, TurnMap
 from server.knowledge.domain.kinds.base import (
     AUTHOR_TAGS,
     FACET_PREFIXES,
+    LISTING_CADENCE,
+    SINGLE_PRESENTER_OFFER,
     AuthorKind,
     Exposure,
     ExposureRoot,
@@ -76,13 +78,11 @@ from server.knowledge.domain.kinds.base import (
     capabilities,
     exposure_of,
     last_complete,
-    parse_bool,
 )
 from server.knowledge.domain.source_contract import FRESHNESS_TARGET_S, Terms
 from server.knowledge.domain.sources import (
     ITEM_FIELDS,
     NOTION_UNSHARE_MIGRATION,
-    OBSERVED_ACCESS,
     KnowledgeSource,
     item_ids,
     page_store_id,
@@ -119,39 +119,6 @@ UNSHARE_BOUND = OptionSpec(
     parse=_bound,
     expects=f"a whole number of seconds, {UNSHARE_BOUND_MIN_S:,} to {UNSHARE_BOUND_MAX_S:,}",
     gate=NOTION_UNSHARE_MIGRATION,
-)
-
-
-# The bounds of an observed source's listing cadence, in seconds: 15 minutes to a day.
-LISTING_CADENCE_MIN_S: Final = 900  # not a setting: the option's wire bounds
-LISTING_CADENCE_MAX_S: Final = 86_400  # not a setting: the option's wire bounds
-
-
-def _cadence(value: Any) -> int:
-    if type(value) is not int or not LISTING_CADENCE_MIN_S <= value <= LISTING_CADENCE_MAX_S:
-        raise ValueError
-    return value
-
-
-# How often an observed source lists each presenter's own account, in seconds. Refused
-# below the smallest cadence its rate holds for its presenters and items
-# (`observed.smallest_cadence_s`), and taken, and answered, only by an observed source.
-LISTING_CADENCE = OptionSpec(
-    key="listing_cadence_s",
-    default=1_800,
-    parse=_cadence,
-    expects=f"a whole number of seconds, {LISTING_CADENCE_MIN_S:,} to {LISTING_CADENCE_MAX_S:,}",
-    for_access=frozenset({OBSERVED_ACCESS}),
-)
-# Whether an observed source offers its presenters the opt-in to storing the items only
-# they open: while it does not, such an item is held back whatever a presenter chose.
-# Taken, and answered, only by an observed source.
-SINGLE_PRESENTER_OFFER = OptionSpec(
-    key="single_presenter_offer",
-    default=True,
-    parse=parse_bool,
-    expects="true or false",
-    for_access=frozenset({OBSERVED_ACCESS}),
 )
 
 
@@ -1068,9 +1035,6 @@ __all__ = [
     "HANDLED",
     "KEPT",
     "LISTED",
-    "LISTING_CADENCE",
-    "LISTING_CADENCE_MAX_S",
-    "LISTING_CADENCE_MIN_S",
     "LOOKUP_ALLOWANCE",
     "MARKS",
     "MAX_LEAD_CHARS",
@@ -1082,7 +1046,6 @@ __all__ = [
     "QUEUE",
     "RETRY",
     "SETTLED",
-    "SINGLE_PRESENTER_OFFER",
     "SPEC",
     "STATE_TAG",
     "TRAVERSAL",

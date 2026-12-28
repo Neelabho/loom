@@ -151,31 +151,26 @@ def test_an_item_one_person_opens_is_held_back_unless_they_opted_in() -> None:
     assert not observed.held_back(["a"], False, nobody)
 
 
-def test_the_cadence_a_rate_meets_grows_with_presenters_and_items() -> None:
+def test_the_cadence_a_rate_meets_grows_with_presenters_and_requests() -> None:
     """Fails when a listing takes no request, the cadence ignores how many listings share
     the rate, or a cadence below the floor is offered."""
     assert observed.listing_requests(0, 100) == 1
     assert observed.listing_requests(250, 100) == 3
     floor = 900
-    small = observed.smallest_cadence_s(
-        presenters=1, items=100, page_size=100, rate_rps=3, floor_s=floor
-    )
+    small = observed.smallest_cadence_s(presenters=1, requests=1, rate_rps=3, floor_s=floor)
     assert small == floor
-    # 2,000 presenters of 10,000 items each: 100 requests a listing, four at once, 3 a
-    # second: 16,667 s, rounded up to the minute.
-    many = observed.smallest_cadence_s(
-        presenters=2000, items=10_000, page_size=100, rate_rps=3, floor_s=floor
-    )
+    assert observed.smallest_cadence_s(presenters=1, requests=0, rate_rps=3, floor_s=0) == 60
+    # 2,000 presenters of 100 requests a listing each, four at once, 3 a second: 16,667 s,
+    # rounded up to the minute.
+    many = observed.smallest_cadence_s(presenters=2000, requests=100, rate_rps=3, floor_s=floor)
     assert many == 16_680
-    assert (
-        observed.requests_per_day(presenters=10, items=250, page_size=100, cadence_s=1800) == 1440
-    )
+    assert observed.requests_per_day(presenters=10, requests=3, cadence_s=1800) == 1440
 
 
 def test_waiting_presenters_are_admitted_while_the_cadence_still_holds() -> None:
     """Fails when a waiting presenter is admitted past what the rate lists at the cadence,
     or one that fits is kept waiting."""
-    kw: dict[str, Any] = {"items": 10_000, "page_size": 100, "rate_rps": 3, "floor_s": 900}
+    kw: dict[str, Any] = {"requests": 100, "rate_rps": 3, "floor_s": 900}
     # One listing of 100 requests at 4 at once, 3 a second: 108 presenters fit 900 s.
     assert observed.admitted(presenting=100, waiting=20, cadence_s=900, **kw) == 8
     assert observed.admitted(presenting=108, waiting=5, cadence_s=900, **kw) == 0

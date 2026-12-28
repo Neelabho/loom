@@ -2279,8 +2279,22 @@ FUNNELS: dict[str, Callable[[_SettingsRecorder], Awaitable[Any]]] = {
     ),
     # What an observed source's listing pass decides on: who presents and through which
     # listing, the addresses the listings it just completed hold, those a new listing
-    # dropped, and the presenter sets already interned.
+    # dropped, the presenter sets already interned, and the listings no row names any
+    # more, which it deletes; and the tally a present, an update and inspect count.
     "presenter source rows": lambda c: presenter_store.source_rows("acme", "src-1", ch=c),  # type: ignore[arg-type]
+    "presenter tally": lambda c: presenter_store.tally(
+        "acme",
+        "src-1",
+        fresh_from=datetime(2026, 1, 1, tzinfo=UTC),
+        now=datetime(2026, 1, 1, 1, tzinfo=UTC),
+        ch=c,  # type: ignore[arg-type]
+    ),
+    "presenter superseded listings": lambda c: presenter_store.delete_superseded(
+        "acme",
+        "src-1",
+        before=datetime(2026, 1, 1, tzinfo=UTC),
+        ch=c,  # type: ignore[arg-type]
+    ),
     "presenter current addresses": lambda c: presenter_store.current_addresses(
         "acme",
         "src-1",

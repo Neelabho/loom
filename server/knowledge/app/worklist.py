@@ -376,9 +376,11 @@ async def observed_waiting(
     source, the longest waiting first: the whole count, and at most `limit` of them. The
     kind's listing role already asked the caller for admin, the role that sets a source's
     cadence. An entry names the source and, in its label, the smallest listing cadence
-    that lists every presenter and every waiting person (`observed_listing.waiting`),
-    and waits since the first of them presented; never a person, and no count of them.
-    The count is exact: a namespace holds few observed sources."""
+    that lists every presenter and every waiting person (`observed_listing.waiting`), or,
+    when that is above the largest a source may set (`cadence_ceiling_s`), that no
+    cadence within the bound does; it waits since the first of them presented. Never a
+    person, and no count of them. The count is exact: a namespace holds few observed
+    sources."""
     # Imported here: the listing pass imports the source handlers.
     from server.knowledge.app import observed_listing
 
@@ -389,6 +391,7 @@ async def observed_waiting(
             if is_observed(src) and (found := await observed_listing.waiting(src)) is not None:
                 rows.append((found.since, src.name, found.smallest_cadence_s))
     rows.sort()
+    ceiling = observed_listing.cadence_ceiling_s()
     entries = [
         Entry(
             kind=OBSERVED_WAITING,
@@ -399,12 +402,24 @@ async def observed_waiting(
             ref="",
             revision=None,
             state="waiting",
-            label=f"listing_cadence_s {smallest} or more lists everyone waiting"[:LABEL_CHARS],
+            label=_waiting_label(smallest, ceiling)[:LABEL_CHARS],
             waiting_since=to_naive_utc(since),
         )
         for since, name, smallest in rows[:limit]
     ]
     return len(rows), False, entries
+
+
+def _waiting_label(smallest: int, ceiling: int) -> str:
+    """What settles an observed source where people wait: a cadence of `smallest` or
+    more, while the largest a source may set (`ceiling`) holds it; else the listing bound
+    or the source's declared rate, since no cadence an update takes lists everyone."""
+    if smallest <= ceiling:
+        return f"listing_cadence_s {smallest} or more lists everyone waiting"
+    return (
+        "no cadence within the bound lists everyone: raise "
+        "knowledge_source_acl_stale_seconds or the source's declared rate"
+    )
 
 
 # The stale sections one count reads; past it the count is capped.

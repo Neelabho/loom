@@ -1,14 +1,16 @@
 """An observed source's listing tables through the store, against the ClickHouse at
 LOOM_CH_HOST: the current listings read back grouped by address hold each presenting
 person's `complete_pass` alone, as their latest row names it, for a source of ten
-thousand presenters too; a new listing's dropped addresses are those the last one held;
-and a presenter set is known in the mirror that interned it alone.
+thousand presenters too, each address with its set's id; a new listing's dropped
+addresses are those the last one held; a presenter set is known in the mirror that
+interned it alone; and a pass deletes the listings no presenter row names.
 
 A defect these fail on: an address read from a stopped or waiting person's listing, from
 an older pass or an older version of a presenter row, or from another source; a read
 that sends the presenters' pointers with the statement, which a large source outgrows;
-a dropped address the new listing still holds; and a set taken as interned in another
-mirror. Skips without LOOM_CH_HOST.
+a dropped address the new listing still holds; a set taken as interned in another
+mirror; and a delete the replicated table refuses, or one that takes a listing a row
+still names or one begun since the pass started. Skips without LOOM_CH_HOST.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from typing import Any
 
 from server.knowledge.domain import observed
 from server.knowledge.store import presenters
+from tests.integration._eventually import wait_until
 from tests.integration._in_process import run
 from tests.integration._resources import unique_org
 
@@ -84,6 +87,10 @@ def test_the_current_listings_hold_each_presenting_person_s_latest_pass_alone(
         ("https://example.com/b", (ADA,), ADA),
     ]
     assert found[0].edited_at == listing[1].edited_at
+    assert [f.set_id for f in found] == [
+        observed.presenter_set_id([ADA, BOB]),
+        observed.presenter_set_id([ADA]),
+    ]
 
 
 def test_one_item_ten_thousand_presenters_list_reads_back_as_one_address(
@@ -150,3 +157,40 @@ def test_a_presenter_set_is_known_in_the_mirror_that_interned_it_alone(
         )
 
     assert run(scenario) == ({ours}, set())
+
+
+def test_a_pass_deletes_the_listings_no_presenter_row_names(ch_client: Any) -> None:
+    org = unique_org("observed-superseded")
+    wiki, other = (str(uuid.uuid4()) for _ in range(2))
+    presenting = observed.PresenterState.PRESENTING.value
+    rows = [
+        _row(org, wiki, ADA, state=presenting, complete_pass="p1"),
+        _row(org, wiki, BOB, state=observed.PresenterState.WAITING.value, complete_pass="p2"),
+        _row(org, wiki, CAT, state=observed.PresenterState.STOPPED.value, complete_pass="p3"),
+    ]
+    listing = [
+        _listed(org, wiki, ADA, "p0", "https://example.com/a"),  # replaced by p1
+        _listed(org, wiki, ADA, "p1", "https://example.com/a"),
+        _listed(org, wiki, BOB, "p2", "https://example.com/b"),
+        _listed(org, wiki, CAT, "p3", "https://example.com/c"),  # a stopped person's
+        _listed(org, wiki, ADA, "p4", "https://example.com/a", minute=20),  # since the pass
+        _listed(org, other, ADA, "p0", "https://example.com/a"),
+    ]
+
+    async def scenario() -> int:
+        await presenters.write(rows)
+        await presenters.write_listing(listing)
+        before = datetime.now(UTC) + timedelta(minutes=10)
+        return await presenters.delete_superseded(org, wiki, before=before)
+
+    def left() -> list[tuple[str, str]]:
+        found = ch_client.query(
+            f"SELECT source_id, pass_id FROM {presenters.LISTING_TABLE} "
+            "WHERE org = {org:String} ORDER BY source_id = {id:String}, pass_id",
+            parameters={"org": org, "id": wiki},
+        )
+        return [("wiki" if sid == wiki else "other", pass_id) for sid, pass_id in found.result_rows]
+
+    kept = [("other", "p0"), ("wiki", "p1"), ("wiki", "p2"), ("wiki", "p4")]
+    assert run(scenario) == 2
+    wait_until(lambda: left() == kept, description="the superseded listings deleted")

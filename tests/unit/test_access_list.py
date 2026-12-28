@@ -401,3 +401,17 @@ def test_a_presenter_set_that_is_no_set_id_or_beside_an_entry_reads_unread(
     assert access_list.from_json(text) == access_list.UNREAD
     with pytest.raises(ValueError, match="presenter set"):
         access_list.AccessList(unread=True, presenters=SET_ID)
+
+
+def test_the_common_list_keeps_a_presenter_set_only_both_name() -> None:
+    """Fails when two different presenter sets, or a set and a list of entries, are taken
+    to have readers in common: neither set's members are known here, so the common list
+    admits nobody. One set in both stays."""
+    listed = access_list.AccessList(presenters=SET_ID)
+    other = access_list.AccessList(presenters="f" * 32)
+    assert access_list.common(listed, listed) == listed
+    assert access_list.common(listed, other) == access_list.AccessList()
+    named = access_list.AccessList(emails=("a@example.com",))
+    assert access_list.common(listed, named) == access_list.AccessList()
+    assert access_list.common(named, listed) == access_list.AccessList()
+    assert access_list.common(listed, access_list.UNREAD) == access_list.UNREAD

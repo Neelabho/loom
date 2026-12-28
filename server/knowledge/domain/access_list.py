@@ -121,9 +121,14 @@ UNREAD = AccessList(unread=True)
 
 def common(a: AccessList, b: AccessList) -> AccessList:
     """Who both lists admit, entry by entry: never wider than either, and `unread` if
-    either is. The origin stays where both lists name the same one."""
+    either is. The origin stays where both lists name the same one, and so does a
+    presenter set: two different sets have no set in common here, so they admit
+    nobody."""
     if a.unread or b.unread:
         return UNREAD
+    if a.presenters or b.presenters:
+        # A list naming a set names nothing else.
+        return AccessList(presenters=a.presenters if a.presenters == b.presenters else "")
     return AccessList(
         emails=tuple(set(a.emails) & set(b.emails)),
         owner=a.owner if a.owner == b.owner else "",
