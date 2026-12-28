@@ -1230,14 +1230,16 @@ First step: `/v1/health` (`memory_links_behind`) names the cause, and the
 
 ## LoomCodeContentDrift
 
-More entries than the chart's floor and share of the ingest tier's entries have more
-stale paths than one reconcile pass heals (`LOOM_CODE_RECONCILE_HEAL_PER_PASS`), for 3
-hours: content drifts faster than the hourly reconcile repairs it, or the heal fails, so
-positional answers (`code.symbol` lines, `code.enclosing`) are wrong for those files.
-Every tier lag can read 0 meanwhile, since a watermark counts commits walked, not rows
-refreshed.
+More entries than the chart's floor and share of the ingest tier's entries have more stale
+paths left after their last reconcile than one reconcile ingests
+(`LOOM_CODE_RECONCILE_HEAL_PER_PASS`), for 3 hours: content drifts faster than the hourly
+reconcile repairs it, the heal fails, or files missing from the index take the reconcile's
+budget first, so positional answers (`code.symbol` lines, `code.enclosing`) are wrong for
+those files. Every tier lag can read 0 meanwhile, since a watermark counts commits walked,
+not rows refreshed.
 
-First step: the `code_ingest` worker's log for a failing heal.
+First step: the `code_ingest` worker's reconcile line for the entry, which gives the paths
+it healed, backfilled and left missing, and its log for a failing heal.
 `loom code reconcile --namespace NS` lists an entry's stale paths and `--heal`
 re-ingests them ([repairs](code-index-operations.md#repairs)). Heals that succeed and
 still fall behind need a larger `LOOM_CODE_RECONCILE_HEAL_PER_PASS`.
