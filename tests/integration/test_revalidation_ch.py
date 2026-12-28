@@ -244,6 +244,9 @@ class _GoneAndMoved:
 
     kind = "gdrive"
 
+    def reads(self, src: KnowledgeSource) -> bool:
+        return True
+
     def selects(self, copy: RevalidationCopy) -> bool:
         return True
 
@@ -271,7 +274,8 @@ async def test_a_sync_turn_retires_what_its_complete_pass_confirmed(
     ns = f"rv-{uuid.uuid4().hex[:8]}"
     seed_source(ch_client, org, ns, NAME)
     _write_copies(ch_client, org, 0, 4, ns=ns)
-    monkeypatch.setattr(revalidation, "_REGISTRY", {"gdrive": _GoneAndMoved()})
+    rv = _GoneAndMoved()
+    monkeypatch.setattr(revalidation, "revalidator_for", {rv.kind: rv}.get)
 
     async def listed_nothing(
         src: KnowledgeSource, state: dict[str, str], run: source_sync.Pass

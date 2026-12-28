@@ -766,7 +766,9 @@ describe("revalidatedLine", () => {
       "Rechecked 40 copies: 1 retired, 1 moved, 1 deferred until legal holds allow retirement (rotation started 3d ago)",
     );
     const held = { ...pass, last_pass: "partial", last_retired: 0, last_moved: 0, last_held: 1 };
-    expect(revalidatedLine(held)).toMatch(/0 moved, 1 deferred until legal holds allow retirement \(.*\); last pass partial$/);
+    expect(revalidatedLine(held)).toMatch(
+      /0 moved, 1 deferred until legal holds allow retirement \(.*\); last pass partial$/,
+    );
   });
 
   // Fails when a partial pass, which applies no removal or move it was not through with,

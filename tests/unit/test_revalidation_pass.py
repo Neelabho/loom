@@ -134,6 +134,9 @@ async def test_a_move_to_the_copys_own_address_and_an_unknown_id_retire_nothing(
     class Reports:
         kind = KIND
 
+        def reads(self, src: Any) -> bool:
+            return True
+
         def selects(self, copy: Any) -> bool:
             return True
 
@@ -144,7 +147,7 @@ async def test_a_move_to_the_copys_own_address_and_an_unknown_id_retire_nothing(
                 moved=[Moved("item-0", _uri(0))],
             )
 
-    revalidation.register(Reports())
+    world.revalidators[KIND] = Reports()
     _, state = await _phase()
     assert world.retired == []
     assert _entry(state)["last"]["pass"] == "complete"
