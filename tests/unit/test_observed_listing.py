@@ -18,7 +18,11 @@ pass that writes over a present or stop made since it read the row; a waiting pr
 admitted past what the rate lists, or out of the order they presented; a request drawn on
 a budget other than the presenter's own connection's, or a listing's requests counted
 other than as drawn; a listing no presenter row names left behind, or a current one
-deleted; a cadence the rate cannot meet, or one past half the listing bound, taken.
+deleted; a cadence the rate cannot meet, or one past half the listing bound, taken; a
+copy at its listed revision that is not searchable, or is marked to be fetched again,
+left unfetched, or a current one fetched or its presenter's account opened; a pass short
+of time that reads the same people's standings again; an item counted stored before its
+copy is; a pass that lists while not every process can erase what it writes.
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import json
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping
 from contextvars import ContextVar
@@ -39,8 +44,9 @@ import pytest
 from server.clients import notion as notion_client
 from server.clients import upstream_draw
 from server.code.app.index.pass_budget import PassBudget
+from server.core import instances
 from server.core.errors import ValidationError
-from server.knowledge.app import connected_accounts, native_write, presenters
+from server.knowledge.app import connected_accounts, native_write, notion_paths, presenters
 from server.knowledge.app import observed_listing as listing
 from server.knowledge.app import source_sync as sync
 from server.knowledge.app import source_sync_mirror as mirror_turn
@@ -53,6 +59,8 @@ from server.settings import settings
 from server.workers import pass_context
 from tests.unit.clickhouse_local import CLICKHOUSE, KeptCH, ddl
 
+# The sync's own item step, before a fixture fakes it.
+_SYNC_ITEM = sync.sync_item
 ORG = "acme"
 SID = "5d1b7c1e-8f0a-4d63-9a51-0d1f2b3c4d5e"
 MIRROR = "acl-0123456789abcdef01234567"
@@ -88,11 +96,13 @@ def _drawn() -> None:
 
 @dataclasses.dataclass
 class Kind:
-    """The kind fake: what each person's own account opens, and what it answered."""
+    """The kind fake: what each person's own account opens, and what it answered. A
+    fetch's error reads as the page store's does."""
 
     opens: dict[str, list[ListedItem]] = dataclasses.field(default_factory=dict)
     complete_enumeration: bool = True
     page_size: int = 100
+    documented: Any = notion_client.DOCUMENTED
     failing: set[str] = dataclasses.field(default_factory=set)
     lookups: dict[str, bool] = dataclasses.field(default_factory=dict)
     lookup_fails: bool = False
@@ -148,6 +158,8 @@ class Kind:
             counts={},
         )
 
+    failure_of = staticmethod(notion_paths.PageStoreListing.failure_of)
+
     def item_id(self, address: str) -> str | None:
         return _item_id(address)
 
@@ -175,6 +187,10 @@ class World:
     reads: int = 0
     # Each delete of superseded listings: the time it was given, and the pointers it saw.
     deletes: list[tuple[datetime, dict[str, str]]] = dataclasses.field(default_factory=list)
+    # Each item the pass handed the sync: its address, its prior copy's id, its revision.
+    synced: list[tuple[str, str | None, str]] = dataclasses.field(default_factory=list)
+    # The presenters whose account the pass opened.
+    opened: list[str] = dataclasses.field(default_factory=list)
 
 
 def _row(person: str, **kw: Any) -> store.PresenterRow:
@@ -331,8 +347,9 @@ def _edges(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(listing, "adapter_for", lambda src: w.kind)
 
     async def _copies(src: Any, turn: sync.TurnResult, **_: Any) -> dict[str, dict[str, str]]:
+        # Every copy, and the searchable ones by item id.
         turn.copies = list(w.copies)
-        return {c["file_id"]: c for c in w.copies}
+        return {c["file_id"]: c for c in w.copies if c.get("searchable", "1")}
 
     async def _require_current(src: Any) -> None:
         return None
@@ -345,6 +362,7 @@ def _edges(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
         return w.standing.get(row.person, True)
 
     async def _access(src: Any, person: str, connection_id: str, **_: Any) -> Any:
+        w.opened.append(person)
         return SimpleNamespace(person=person)
 
     async def _refresh(src: Any, copies: Any, list_of: Any, behind: Any = None) -> set[Any]:
@@ -364,14 +382,25 @@ def _edges(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
         run: Any,
         turn: Any,
         fetch_and_write: Any,
-        *_: Any,
-        **__: Any,
+        before_fetch: Any = None,
+        **_: Any,
     ) -> bool:
-        # As the sync's own: no fetch once the pass's bound is spent, each one taking one.
+        # As the sync's own: a current copy is skipped (`unchanged_copy`, the sync's own
+        # test); the kind's check before the fetch may settle an item; no fetch once the
+        # pass's bound is spent, each one taking one; a written item is the turn's.
+        w.synced.append((uri, prior and prior["file_id"], str(f["modifiedTime"])))
+        if sync.unchanged_copy(prior, str(f["modifiedTime"]), uri):
+            turn.unchanged += 1
+            return True
+        if before_fetch is not None and (settled := await before_fetch()):
+            return settled != "stop"
         if sync._fetches_stopped(run, turn):
             return False
         run.left -= 1
-        return await fetch_and_write() != "stop"
+        outcome = await fetch_and_write()
+        if outcome == "written":
+            turn.addresses_touched.add(uri)
+        return outcome != "stop"
 
     async def _write_native(src: Any, doc: NativeDocument, **_: Any) -> str:
         w.events.append(("copy", (doc.source_uri, doc.access)))
@@ -403,13 +432,15 @@ def _edges(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(upstream_draw, "scope", _scope)
 
 
-def _pass(w: World, *, left: int = 1000, run: sync.Pass | None = None) -> sync.TurnResult:
+def _pass(
+    w: World, *, left: int = 1000, run: sync.Pass | None = None, standings_from: int = 0
+) -> sync.TurnResult:
     """One pass over `w`, with `left` of the pass's document bound."""
     result = sync.TurnResult()
     result.full = True
     started = time.monotonic()
     run = run or sync.Pass(budget=PassBudget(started, started + 600), left=left)
-    asyncio.run(listing.run_pass(WIKI, run, result))
+    asyncio.run(listing.run_pass(WIKI, run, result, standings_from=standings_from))
     return result
 
 
@@ -559,7 +590,8 @@ def test_every_list_is_written_before_any_fetch_and_whatever_the_bound_refuses(
     """The pass's document bound holds one fetch of two: the sets are interned a step at
     a time and every stored copy is brought to its list before that fetch, one whose item
     only an opted-out presenter lists, or nobody does, to unread. The counts are written
-    all the same, and nothing is retired, since not every fetch ran."""
+    all the same, an item the bound left unfetched counted neither stored nor held back,
+    and nothing is retired, since not every fetch ran."""
     monkeypatch.setattr(listing, "SETS_PER_STEP", 1)
     world.rows = {
         A: _complete(A, "old-a", timedelta(hours=1), single_presenter_opt_in=True),
@@ -591,7 +623,64 @@ def test_every_list_is_written_before_any_fetch_and_whatever_the_bound_refuses(
     assert fetched == [_page(1)] and result.cut
     assert world.retired_with == []
     counted = {p: (world.rows[p].readable_count, world.rows[p].held_back_count) for p in (A, B, C)}
-    assert counted == {A: (2, 0), B: (2, 0), C: (1, 1)}
+    assert counted == {A: (2, 0), B: (1, 0), C: (0, 1)}
+
+
+def test_a_copy_at_its_listed_revision_is_fetched_again_when_not_searchable_or_marked(
+    world: World,
+) -> None:
+    """Every listed item goes through the sync's own item step with its searchable copy:
+    one whose write was cut between its row and its chunks, or one a narrowed strip rule
+    marked, is fetched again at the same revision; a current one is not, and no account
+    is opened for it. A copy at its revision takes its set at once."""
+    world.rows = {
+        A: _complete(A, "old-a", timedelta(minutes=5), single_presenter_opt_in=True),
+        B: _complete(B, "old-b", timedelta(minutes=5)),
+    }
+    world.listing = [
+        store.ListingRow(ORG, "support", SID, person, f"old-{person[0]}", _page(n), EDITED, EDITED)
+        for person, pages in ((A, (1, 2, 3)), (B, (1,)))
+        for n in pages
+    ]
+    world.copies = [
+        _copy(1, presenters=(A,)),
+        {**_copy(2), "searchable": ""},
+        {**_copy(3), "boilerplate_refetch": "1"},
+    ]
+    result = _pass(world)
+    fetched = [address for _, what, address in world.kind.calls if what == "fetch"]
+    assert fetched == [_page(2), _page(3)] and world.opened == [A]
+    # A copy's own stamp is the revision it is synced at while the listing gives the same
+    # edit; the unsearchable one has no searchable copy, so it is synced as a new item.
+    assert world.synced == [
+        (_uri(1), f"{1:032x}", EDITED.isoformat()),
+        (_uri(2), None, sync.stamp_of(EDITED)),
+        (_uri(3), f"{3:032x}", EDITED.isoformat()),
+    ]
+    assert result.unchanged == 1
+    assert dict(e[1] for e in world.events if e[0] == "list")[_uri(1)] == _set_of(A, B)
+    assert (world.rows[A].readable_count, world.rows[B].readable_count) == (3, 1)
+
+
+def test_a_current_copy_is_settled_by_the_sync_s_item_step_with_no_fetch(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The sync's own item step, unfaked, for a copy at its listed revision: its links,
+    behind its text, are queued to be derived again, its wait is dropped, and nothing is
+    fetched or opened."""
+    monkeypatch.setattr(sync, "sync_item", _SYNC_ITEM)
+    world.rows = {A: _complete(A, "old-a", timedelta(minutes=5), single_presenter_opt_in=True)}
+    world.listing = [store.ListingRow(ORG, "support", SID, A, "old-a", _page(1), EDITED, EDITED)]
+    world.copies = [{**_copy(1), "links_behind": "1"}]
+    result = sync.TurnResult()
+    result.full = True
+    result.waits = {f"{1:032x}": [EDITED.isoformat(), 1, "http_500"]}
+    started = time.monotonic()
+    run = sync.Pass(budget=PassBudget(started, started + 600), left=1000)
+    asyncio.run(listing.run_pass(WIKI, run, result))
+    assert result.links_behind == [_uri(1)] and result.waits == {}
+    assert result.unchanged == 1 and world.kind.calls == [] and world.opened == []
+    assert world.retired_with == [{f"{1:032x}": _uri(1)}]
 
 
 def test_the_other_standings_are_read_once_the_pointers_are_written_and_while_time_lasts(
@@ -622,6 +711,34 @@ def test_the_other_standings_are_read_once_the_pointers_are_written_and_while_ti
     _pass(world, run=run)
     assert read == [(B, world.rows[A].complete_pass)] and read[0][1] != "old-a"
     assert (world.rows[B].state, world.rows[C].state) == ("stopped", "presenting")
+
+
+def test_a_pass_short_of_time_reads_the_next_people_s_standings(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when every pass short of time reads the same people first: each starts where
+    the last stopped, kept in the turn's counts as a place, never a person, and goes round."""
+    world.rows = {p: _complete(p, f"old-{p[0]}", timedelta(minutes=5)) for p in (A, B, C)}
+    read: list[str] = []
+    runs: list[sync.Pass] = []
+
+    async def _still(src: Any, row: store.PresenterRow) -> bool | None:
+        read.append(row.person)
+        runs[-1].budget.stop_after = runs[-1].budget.started  # out of time after one
+        return True
+
+    monkeypatch.setattr(presenters, "still_presents", _still)
+    monkeypatch.setattr(listing, "STANDINGS_AT_ONCE", 1)
+    at, places = 0, []
+    for _ in range(4):
+        started = time.monotonic()
+        runs.append(sync.Pass(budget=PassBudget(started, started + 600), left=1000))
+        counts = _pass(world, run=runs[-1], standings_from=at).kind_state[listing.KIND_STATE]
+        at = listing._standings_from({listing.KIND_STATE: counts})
+        places.append(at)
+    assert read == [A, B, C, A] and places == [1, 2, 0, 1]
+    assert listing._standings_from({listing.KIND_STATE: {listing.STANDINGS_FROM: "b"}}) == 0
+    assert listing._standings_from({}) == 0
 
 
 def test_a_value_error_inside_a_fetch_waits_as_a_failed_fetch(world: World) -> None:
@@ -886,25 +1003,39 @@ def test_an_observed_source_s_turn_is_its_listing_pass_in_the_mirror(
         return MIRROR
 
     async def _state(src: Any, mirror: str) -> dict[str, str]:
-        return {"detail": "{}", "state_value": ""}
+        detail = {listing.KIND_STATE: {"listed": 1, listing.STANDINGS_FROM: 2}}
+        return {"detail": json.dumps(detail), "state_value": ""}
 
     @contextlib.asynccontextmanager
     async def _charged(*_: Any, **__: Any) -> AsyncIterator[None]:
         yield
 
-    async def _run_pass(src: Any, run: Any, result: Any) -> None:
-        seen.append(src.mirror)
+    async def _run_pass(src: Any, run: Any, result: Any, *, standings_from: int) -> None:
+        seen.append((src.mirror, standings_from))
+
+    fleet = {"at": True}
+
+    async def _fleet_at(migration: int) -> bool:
+        assert migration == observed.LISTING_MIGRATION
+        return fleet["at"]
 
     monkeypatch.setattr(mirrors, "ensure_mirror", _ensure)
     monkeypatch.setattr(sync, "mirror_state", _state)
     monkeypatch.setattr(mirror_turn, "charged_to_mirror", _charged)
     monkeypatch.setattr(listing, "run_pass", _run_pass)
+    monkeypatch.setattr(instances, "fleet_at_cached", _fleet_at)
     turn = sync._turn_of(unhomed)
     assert turn is listing.turn
     started = time.monotonic()
     run = sync.Pass(budget=PassBudget(started, started + 600), left=1000)
     result = asyncio.run(turn(unhomed, {}, run))
-    assert seen == [MIRROR] and result.mirror == MIRROR and result.full
+    assert seen == [(MIRROR, 2)] and result.mirror == MIRROR and result.full
+    assert result.complete
+    # While a process whose erasure knows neither listing table runs, nothing is listed.
+    fleet["at"] = False
+    result = asyncio.run(turn(unhomed, {}, run))
+    assert seen == [(MIRROR, 2)] and not result.complete
+    assert result.note == listing.ROLLOUT_NOTE
     monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: True)
     assert sync._syncable(unhomed)
     monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: False)
@@ -1064,6 +1195,25 @@ def test_the_cadence_is_the_stated_one_within_a_pass_s_interval_and_half_the_bou
     assert listing.cadence_of(stated) == 2400
 
 
+@pytest.mark.parametrize(
+    ("stale_s", "ceiling", "raises"),
+    [
+        (3600, 1800, True),
+        (172_799, 86_399, True),
+        (172_800, 86_400, False),
+        (604_800, 86_400, False),
+    ],
+)
+def test_the_largest_cadence_is_half_the_bound_and_a_day_at_most(
+    monkeypatch: pytest.MonkeyPatch, stale_s: int, ceiling: int, raises: bool
+) -> None:
+    """Fails when the ceiling passes what the option takes, or raising the bound is
+    advised where it no longer raises the ceiling."""
+    monkeypatch.setattr(settings, "knowledge_source_acl_stale_seconds", stale_s)
+    assert listing.cadence_ceiling_s() == ceiling
+    assert listing.bound_raises_ceiling() is raises
+
+
 def test_a_cadence_the_source_cannot_meet_is_refused_naming_the_smallest(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1148,8 +1298,8 @@ def test_the_summary_counts_presenters_by_state_and_never_names_one(
 
 
 def _scoped(items: list[dict[str, Any]], page: dict[str, Any]) -> bool:
-    src = dataclasses.replace(WIKI, items=items)
-    adapter = listing.adapter_for(src)
+    adapter = listing.adapter_for(dataclasses.replace(WIKI, items=items))
+    assert isinstance(adapter, notion_paths.PageStoreListing)
     return adapter.keep(page)
 
 

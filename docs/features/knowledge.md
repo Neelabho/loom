@@ -3976,7 +3976,12 @@ half is refused 422 `BAD_CONFIG`, `reason: kind_options`, and one below the smal
 cadence the source's rate can list every presenter at is refused 422
 `cadence_unmeetable`, with that cadence in `smallest_s`. The rate is checked against the
 requests each presenter's last complete listing sent, lookups included, in the part of
-each sync interval a pass's mirrored sources start in, where the source's listings run. Each item is
+each sync interval a pass's mirrored sources start in, where the source's listings run.
+The check takes that part to be the source's own: the deployment's other mirrored sources
+start their turns in it too, and where they take it the source's listings fall behind,
+their presenters go stale and admit nobody, and the `LoomObservedListingStale` alert
+fires. Until every Loom process runs the build that lists, a pass lists nothing and the
+source's turn ends incomplete. Each item is
 stored and embedded once, however many presenters list it, under the presenter set of
 those whose current listing holds it. An item only one presenter lists, or one the kind reports private to
 one person, is held back unstored unless the source offers the single-presenter opt-in
@@ -3990,9 +3995,9 @@ nobody from the next pass on, and is retired in the first pass whose fetches all
 bound, every copy once nobody presents. A listing of nothing where the presenter's last
 listing held items counts as failed and keeps their last one, so it retires nothing.
 After its listings, while it has time, every pass checks that each presenter whose
-listing counts toward an item is still active and still reads the collection; one who is
-not is set `stopped`, their listing counts toward no item from that pass on, and their
-account sends no request. Each request through a
+listing counts toward an item is still active and still reads the collection, going on
+from where the last pass's checks stopped; one who is not is set `stopped`, their listing
+counts toward no item from that pass on, and their account sends no request. Each request through a
 presenter's account reads their own presenter row again, so a stop, or a present through
 another account, ends the pass's use of their credential at its next request. A pass
 deletes the listings no presenter row names any more, so the listing rows hold about one
@@ -4005,8 +4010,9 @@ the bound), `waiting`, `in_progress` (first listing not complete), `cadence_s`,
 `smallest_cadence_s` and `listing_requests_per_day`. The dashboard shows them under the
 source's **Presenters** row. The namespace's worklist lists each observed source where
 people wait to be listed to its admins, kind `observed_waiting`, with the smallest cadence
-that lists everyone, or, when that is above half the bound, the most an update takes, that
-no cadence within the bound does ([worklist](namespaces-and-sharing.md#people-waiting-on-an-observed-source-in-the-worklist)).
+that lists everyone, or, when that is above the most an update takes (half the bound, a
+day at most), that no cadence does and what to raise instead
+([worklist](namespaces-and-sharing.md#people-waiting-on-an-observed-source-in-the-worklist)).
 The source's spend is its catalogue card's, as any source's
 ([spend per source](observability/cost-and-usage.md#spend-per-source)): its turns' writes
 and embeddings, booked to it in its mirror's ledger; a listing request carries no price.
@@ -4024,8 +4030,9 @@ also answers the caller's `single_presenter_opt_in` and whether the source offer
 (`single_presenter_offered`), and while they present, their `first_listing_state`
 (`in_progress`, `complete` or `failed`; `''` while they wait or after they stop). While
 they present with a complete listing it answers `readable_from`, when that listing
-started, `readable_count`, the items of it the source stores, and `held_back_count`, the
-items only they open that were not stored because they did not opt in. Settings →
+started, `readable_count`, the items of it the source stores (an item still to be
+fetched counts once its copy is written), and `held_back_count`, the items only they open
+that were not stored because they did not opt in. Settings →
 Connected accounts shows them as listed and stored counts, since no reader is admitted to
 an observed copy in this build. A present starts `waiting` while the source's rate cannot
 list one more presenter at its cadence, or while someone waits ahead of them, and the pass

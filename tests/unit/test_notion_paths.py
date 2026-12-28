@@ -29,6 +29,7 @@ from server.knowledge.domain.kinds import (
     NativeDocument,
 )
 from server.knowledge.domain.kinds import notion as kind
+from server.knowledge.domain.observed import FetchFailure
 from server.knowledge.domain.sources import SYNC_WORKER_ACTOR, KnowledgeSource
 from server.knowledge.store import sources as store
 from server.settings import settings
@@ -612,6 +613,54 @@ async def test_a_page_the_sync_writes_no_copy_of_is_not_fetched(
 
 def test_a_listed_item_s_sharing_cannot_be_told() -> None:
     assert notion_paths.private_to_one(ListedItem(_url(P), None)) is None
+
+
+@pytest.mark.parametrize(
+    ("error", "failed"),
+    [
+        (notion_paths.NoText("no_text"), FetchFailure("no_text", final=True)),
+        (notion.TooLarge("too_large"), FetchFailure("too_large", final=True)),
+        (
+            notion.RateLimited("slow down", status=429),
+            FetchFailure("http_429", account_done=True, error="slow down"),
+        ),
+        (
+            notion.CredentialRefused("revoked", status=401),
+            FetchFailure("http_401", account_done=True, error="revoked"),
+        ),
+        (
+            notion.CredentialRefused("not shared", status=403),
+            FetchFailure("http_403", final=True, error="not shared"),
+        ),
+        (notion.VendorError("down", status=503), FetchFailure("http_503", error="down")),
+        (ValueError("a time that does not parse"), None),
+    ],
+)
+def test_a_failed_fetch_reads_as_the_listing_pass_takes_it(
+    error: Exception, failed: FetchFailure | None
+) -> None:
+    """Fails when a page the store refused waits on, a rate limit or a refused credential
+    leaves the account in use for the pass, or an error not the store's reads as one."""
+    assert notion_paths.PageStoreListing.failure_of(error) == failed
+
+
+@pytest.mark.asyncio
+async def test_the_listing_adapter_binds_the_source_s_scope_and_the_store_s_rate(
+    fake: PageStore,
+) -> None:
+    _people(fake)
+    src = KnowledgeSource(
+        org="acme",
+        namespace="docs",
+        name="wiki",
+        kind="notion",
+        source_id="5d1b7c1e-8f0a-4d63-9a51-0d1f2b3c4d5e",
+        items=[{"type": "page", "id": P}],
+    )
+    adapter = notion_paths.listing(src, complete_enumeration=True)
+    assert adapter.complete_enumeration and adapter.documented == notion.DOCUMENTED
+    assert [i.address async for i in adapter.list_for(X)] == [_url(P)]
+    assert adapter.item_id(_url(P)) == P and adapter.item_id("https://example.com/x") is None
 
 
 def test_the_listing_functions_keep_their_signatures() -> None:

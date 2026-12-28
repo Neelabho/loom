@@ -21,12 +21,15 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from math import ceil
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
 from server.knowledge.domain import document_access
 from server.knowledge.domain.kinds import ListedItem, NativeDocument
 from server.knowledge.domain.kinds.base import SINGLE_PRESENTER_OFFER
 from server.knowledge.domain.sources import KnowledgeSource
+
+if TYPE_CHECKING:
+    from server.core.upstream_budget import Declared  # the budget store's module: no I/O here
 
 # The migration that adds `loom.knowledge_source_presenters`: `knowledge.source.add`
 # takes `access: observed` only once every live process runs it (`machines.fleet_at`),
@@ -76,9 +79,11 @@ def joined(state: str) -> bool:
     return state in JOINED_STATES
 
 
-# The migration that adds the listing rows and the interned presenter sets: a pass writes
-# them, and the presenter rows' counts, only on a build that runs it, and no observed
-# source exists before `OBSERVED_MIGRATION`'s fleet mark.
+# The migration that adds the listing rows and the interned presenter sets: a pass runs,
+# and writes them and the presenter rows' counts, only once every live process runs it
+# (`instances.fleet_at_cached`), so no row of either names a person while a process whose
+# erasure knows neither table could run one. No observed source exists before
+# `OBSERVED_MIGRATION`'s fleet mark.
 LISTING_MIGRATION: Final = 500
 # The most seconds a presenter's last complete listing admits them after it started,
 # whatever knowledge_source_acl_stale_seconds says: half the listing rows' TTL, a literal
@@ -120,21 +125,41 @@ def fresh(presenter: Listed, bound_s: int, now: datetime) -> bool:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class FetchFailure:
+    """A failed fetch through a presenter's account, as its kind reads the error: the
+    item's `reason`; given up on its revision until it changes (`final`), else waiting a
+    pass; `account_done` when every later request through that account would meet the
+    same answer (a rate limit, a refused credential), so the pass sends it none; and the
+    client's own message (`error`)."""
+
+    reason: str
+    final: bool = False
+    account_done: bool = False
+    error: str = ""
+
+
 class ListingAdapter[C](Protocol):
     """How observed access lists a kind under one presenter's own account `C`: every item
     it opens (`list_for`), whether it opens one now (`lookup`), whether the kind reports an
     item private to one person (`private_to_one`; None: it cannot tell), the item as the
-    kind's sync composes it (`fetch`), and the upstream id an address names (`item_id`,
-    the id a stored copy keeps; None for an address of no item). `complete_enumeration`: a
-    complete listing names every item the account opens, so an item's absence from it is
-    evidence; otherwise only a lookup that answers False is. `page_size`: the items one
-    listing request returns."""
+    kind's sync composes it (`fetch`), how a fetch's error reads (`failure_of`; None for
+    one the kind does not know, which waits as a failed fetch), and the upstream id an
+    address names (`item_id`, the id a stored copy keeps; None for an address of no item).
+    `complete_enumeration`: a complete listing names every item the account opens, so an
+    item's absence from it is evidence; otherwise only a lookup that answers False is.
+    `page_size`: the items one listing request returns. `documented`: the store's
+    published rate, the one a presenter's credential lists at where the source declares
+    none."""
 
     @property
     def complete_enumeration(self) -> bool: ...
 
     @property
     def page_size(self) -> int: ...
+
+    @property
+    def documented(self) -> Declared: ...
 
     def list_for(self, presenter_conn: C) -> AsyncIterator[ListedItem]: ...
 
@@ -143,6 +168,8 @@ class ListingAdapter[C](Protocol):
     def private_to_one(self, item: ListedItem) -> bool | None: ...
 
     async def fetch(self, presenter_conn: C, address: str) -> NativeDocument: ...
+
+    def failure_of(self, error: Exception) -> FetchFailure | None: ...
 
     def item_id(self, address: str) -> str | None: ...
 
@@ -253,6 +280,7 @@ __all__ = [
     "NOTICE_VERSION",
     "OBSERVED_MIGRATION",
     "SET_ID_CHARS",
+    "FetchFailure",
     "FirstListingState",
     "Listed",
     "ListedAddress",

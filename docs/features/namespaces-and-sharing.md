@@ -2329,10 +2329,10 @@ waiting person, as inspect's `observed.smallest_cadence_s` does. It names no per
 counts none. An admin settles it (`settle_op: knowledge.source.update`,
 `settle_role: admin`) by setting `kind_options.listing_cadence_s` to at least that
 cadence; the next sync pass admits those waiting, in the order they presented, and the
-source leaves the kind once nobody waits. When that cadence is above half of
-`LOOM_KNOWLEDGE_SOURCE_ACL_STALE_SECONDS`, the most an update takes, the label says no
-cadence within the bound lists everyone instead: an operator raises the bound, or the
-admin declares a higher rate for the source.
+source leaves the kind once nobody waits. When that cadence is above the most an update
+takes, half of `LOOM_KNOWLEDGE_SOURCE_ACL_STALE_SECONDS` and a day at most, the label says
+instead that no cadence lists everyone: the admin declares a higher rate for the source,
+or, while the bound is what holds the cadence below a day, an operator raises the bound.
 
 #### Questions in the worklist
 

@@ -4604,7 +4604,13 @@ that does not run the migration that adds the presenter table
 
 An observed source's sync turn is its listing pass (`observed_listing.turn`), run in its
 namespace's mirror with no request auth. A mirrored source is due every pass, so the
-pass runs each sync interval and decides itself which presenters are due.
+pass runs each sync interval and decides itself which presenters are due. Its turn
+starts past the mirrored phase's document bound, which its listings and lists do not
+spend; only its fetches wait for a pass with room. Until every live process runs the
+migration that adds the listing tables (`observed.LISTING_MIGRATION`, read through
+`instances.fleet_at_cached`), the turn lists nothing and ends incomplete
+(`observed_listing.ROLLOUT_NOTE`): an older process's erasure knows neither table, so no
+row of them names a person while one could run.
 
 1. **Admit.** Waiting presenters are set `presenting`, in the order they presented, while
    the source's rate can list them at its cadence beside those presenting
@@ -4620,10 +4626,13 @@ pass runs each sync interval and decides itself which presenters are due.
    them for the pass and leaves their row, so their last listing ages past the bound.
    Once the listings of step 3 end and their pointers are written, every other presenter
    whose current listing counts toward an item's set is checked the same way,
-   `observed_listing.STANDINGS_AT_ONCE` at a time, until the pass is out of time (the
-   rest are checked at a later pass), so a person deactivated or removed from the
-   collection while their listing was not due counts toward no set from that pass on, and
-   an item only they listed admits nobody.
+   `observed_listing.STANDINGS_AT_ONCE` at a time, until the pass is out of time. The
+   checks go round those people in person order from where the last pass's stopped, a
+   place the turn's state keeps as a count (`observed_listing.STANDINGS_FROM`), so a pass
+   short of time checks the next people and every one is reached in turn. A person
+   deactivated or removed from the collection while their listing was not due counts
+   toward no set from the first pass that checks them, and an item only they listed
+   admits nobody.
 3. **List.** The listing runs through the presenter's own connected account
    (`connected_accounts.presenter_access`), in an upstream draw scope keyed by their
    connection (`upstream_draw.credential_ref(connection_id=...)`), so every request
@@ -4662,9 +4671,15 @@ pass runs each sync interval and decides itself which presenters are due.
    revision differs from its stored one takes only what its stored list and its set both
    admit (`access_list.common`): its set while that did not change, nobody while it did,
    so a fetch that waits or is given up leaves no presenter who lost the item reading the
-   old text. Then each new revision is fetched once, through the presenter who listed it
-   first (the next one whose account opens when theirs does not), and written as the
-   kind's sync writes it. The fetches stop at the pass's document bound
+   old text. Then each listed item is synced as the kind's sync syncs each item it lists
+   (`source_sync.sync_item`): a copy stored at the listed revision is skipped, unless its
+   chunks are not searchable (a write cut between its row and its chunks) or it is marked
+   to be fetched again (a narrowed strip rule), and its links are derived again when they
+   are behind its text. Any other item is fetched once, through the presenter who listed
+   it first (the next one whose account opens when theirs does not), whose account is
+   opened only then, and written as the kind's sync writes it. How a fetch's error reads,
+   given up or waiting, is the kind's (`ListingAdapter.failure_of`). The fetches stop at
+   the pass's document bound
    (`knowledge_source_mirror_documents_per_pass`, shared by the mirrored phase) or its
    time, and the rest wait for a later pass; no list waits on them. A synced block
    whose content lives under another page's block is left out of the fetched text,
@@ -4699,7 +4714,8 @@ is still the one the pass read, so a present or a stop made during the pass keep
 own row.
 
 The cadence is the source's `listing_cadence_s` kind option (default 1,800 s), used
-within a sync interval (`knowledge_source_sync_interval_seconds`) and half the bound. An
+within a sync interval (`knowledge_source_sync_interval_seconds`) and half the bound, at
+most the option's day (`observed_listing.cadence_ceiling_s`). An
 add or update with a cadence above half the bound is refused 422 `BAD_CONFIG`
 (`kind_options`), as is either option on a source of any other access. One
 below the smallest cadence the source's rate meets for every presenter and waiting
@@ -4714,11 +4730,16 @@ start in (`observed_listing.listing_share`): the source's turn runs in a pass's 
 phase, the first third of the three quarters of `knowledge_source_sync_max_pass_seconds`
 in which a pass starts work, so the share is that phase over the sync interval (150 s of
 each 900 s with the defaults). A listing begun in the phase may run past it, and the
-estimate does not count that time. Inspect's counts and
+estimate does not count that time. The estimate takes the phase to be the source's own,
+which it is not: the deployment's other mirrored sources start their turns in it too, a
+native one alone at a time, so where they take the phase the source's listings fall
+behind the cadence. Its presenters then go stale and admit nobody, the closed side, and
+`LoomObservedListingStale` fires; the admission it made stands. Inspect's counts and
 the worklist entry come from one aggregate read of the presenter rows
-(`presenters.tally`). When the smallest cadence that lists everyone is above half the
-bound, the most an add or update takes, the worklist entry says that no cadence within
-the bound lists everyone, naming the bound and the declared rate.
+(`presenters.tally`). When the smallest cadence that lists everyone is above the most an
+add or update takes, the worklist entry says that no cadence lists everyone, naming the
+declared rate, and the bound while raising it raises that most
+(`observed_listing.bound_raises_ceiling`).
 
 `loom.knowledge_presenter_listing` (`MergeTree`, partitioned by day of `listed_at` and
 ordered by org, source, presenter, pass and address) holds one row per item per listing,

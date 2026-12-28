@@ -2632,6 +2632,10 @@ Causes and remedies:
   `LOOM_KNOWLEDGE_SOURCE_SYNC_INTERVAL_SECONDS`. Lower `kind_options.listing_cadence_s`.
 - Many first listings at once: presenters wait for their first complete listing
   (`in_progress`) after a source was added; the share falls as those listings complete.
+- Other mirrored sources take the pass's mirrored phase: the rate check takes the phase to
+  be the observed source's own, so where other mirrored turns fill it, its listings fall
+  behind the cadence. Raise `kind_options.listing_cadence_s`, or
+  `LOOM_KNOWLEDGE_SOURCE_SYNC_MAX_PASS_SECONDS`, whose first quarter is the phase.
 
 ## LoomAccessListStale
 

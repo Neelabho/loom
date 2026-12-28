@@ -456,9 +456,10 @@ KINDS: tuple[Kind, ...] = (
             "that lists every presenter and every waiting person; a namespace admin sets "
             "kind_options.listing_cadence_s to at least it with knowledge.source.update, and "
             "the next pass admits those waiting, in the order they presented. When that "
-            "cadence is above half of knowledge_source_acl_stale_seconds, the most an update "
-            "takes, the entry says no cadence within the bound lists everyone: an operator "
-            "raises the bound, or the admin declares a higher rate for the source."
+            "cadence is above the most an update takes (half of "
+            "knowledge_source_acl_stale_seconds, and a day at most), the entry says no "
+            "cadence lists everyone: the admin declares a higher rate for the source, or, "
+            "while the bound is what holds the cadence down, an operator raises it."
         ),
         settle_op="knowledge.source.update",
         settle_role="admin",

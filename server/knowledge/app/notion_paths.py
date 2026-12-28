@@ -2,7 +2,8 @@
 person acknowledges before its copies are read collection-wide: a stored source's from its
 sync state (`exposure`), and a source being added's from a preview of the search
 (`preview`). And the listing of one person's own account, which observed access reads
-items through (`list_for`, `lookup`, `private_to_one`, `fetch`).
+items through (`list_for`, `lookup`, `private_to_one`, `fetch`), bound for one observed
+source as its listing adapter (`PageStoreListing`, `listing`).
 
 Every request goes through `server.clients.notion` under the caller's upstream draw scope,
 so a listing's draws count against the credential the caller opened the scope for. Nothing
@@ -12,19 +13,21 @@ here writes: a fetched page is composed as the sync composes its copy and handed
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from itertools import islice
 from typing import Any, Final, Literal
 
 from server.clients import notion
-from server.clients._checked_access import Credential
+from server.clients._checked_access import CheckedAccess, Credential
 from server.core.datetimes import parse_iso_aware, utc_now
+from server.core.upstream_budget import Declared
 from server.knowledge.app import source_sync as sync
 from server.knowledge.app import source_sync_notion as pages
-from server.knowledge.domain import source_links
+from server.knowledge.domain import observed, source_links
 from server.knowledge.domain.kinds import Exposure, ExposureRoot, ListedItem, NativeDocument
 from server.knowledge.domain.kinds import notion as kind
-from server.knowledge.domain.sources import KnowledgeSource, home, json_object
+from server.knowledge.domain.sources import KnowledgeSource, home, item_ids, json_object
 from server.knowledge.store import sources as store
 
 # Search pages one preview reads at most, a hundred objects each: about seven seconds at
@@ -33,6 +36,8 @@ EXPOSURE_PREVIEW_PAGES: Final = 20  # not a setting: a bound on one dry run's re
 # Roots one exposure titles by a read at most, a request each, the largest first: about
 # seven seconds at the store's pace.
 EXPOSURE_TITLE_READS: Final = 20  # not a setting: a bound on one exposure's requests
+# The items the search answers a request: its largest page.
+SEARCH_PAGE_SIZE: Final = 100  # not a setting: the store's own bound
 
 _Read = Callable[[Credential, str], Awaitable[dict[str, Any]]]
 # The read that answers a root of each kind with its title.
@@ -266,13 +271,92 @@ async def fetch(presenter_conn: Credential, address: str) -> NativeDocument:
     return doc
 
 
+@dataclass(frozen=True, slots=True)
+class PageStoreListing:
+    """The listing functions above bound for one observed source
+    (`observed.ListingAdapter`): its scope and exclusions applied to each page as the
+    search answers it (`keep`), the store's errors read as the listing pass takes them
+    (`failure_of`), and the store's published rate."""
+
+    complete_enumeration: bool
+    keep: Callable[[Mapping[str, Any]], bool]
+    page_size: int = SEARCH_PAGE_SIZE
+    documented: Declared = notion.DOCUMENTED
+
+    def list_for(self, presenter_conn: CheckedAccess) -> AsyncIterator[ListedItem]:
+        return list_for(presenter_conn, keep=self.keep)
+
+    async def lookup(self, presenter_conn: CheckedAccess, address: str) -> bool:
+        return await lookup(presenter_conn, address)
+
+    def private_to_one(self, item: ListedItem) -> bool | None:
+        return private_to_one(item)
+
+    async def fetch(self, presenter_conn: CheckedAccess, address: str) -> NativeDocument:
+        return await fetch(presenter_conn, address)
+
+    @staticmethod
+    def failure_of(error: Exception) -> observed.FetchFailure | None:
+        """How a failed `fetch` reads: a page with no text or past the size bound, or one
+        the store refused, is given up on its revision; a rate limit or a refused
+        credential sends no later request through the account in the pass, and the page
+        waits, as it does on any other failure of the store. None for an error that is
+        not the store's."""
+        if isinstance(error, NoText):
+            return observed.FetchFailure("no_text", final=True)
+        if isinstance(error, notion.TooLarge):
+            return observed.FetchFailure("too_large", final=True)
+        if not isinstance(error, notion.VendorError):
+            return None
+        reason, message = sync.vendor_reason(error), sync.client_error(error)
+        if notion.ends_turn(error):
+            return observed.FetchFailure(reason, account_done=True, error=message)
+        return observed.FetchFailure(reason, final=error.refused, error=message)
+
+    def item_id(self, address: str) -> str | None:
+        return page_id_of(address)
+
+
+def listing(src: KnowledgeSource, *, complete_enumeration: bool) -> PageStoreListing:
+    """The observed `src`'s listing adapter: its pages as its items scope them
+    (`_scope`)."""
+    return PageStoreListing(complete_enumeration=complete_enumeration, keep=_scope(src.items))
+
+
+def _scope(items: Sequence[Mapping[str, Any]]) -> Callable[[Mapping[str, Any]], bool]:
+    """Whether a page the search answers is in a source of `items`: never one its
+    exclusions keep out (`kinds.notion.excluded`); every other one for a source that reads
+    the workspace; else a page it names, or one whose parent is a page, database or data
+    source it names, since the search reports no deeper ancestry."""
+    listed = [dict(i) for i in items]
+    ex = kind.Exclusions.of(listed)
+    workspace = kind.reads_workspace(listed)
+    named = frozenset(i for item_type in ("page", "database") for i in item_ids(listed, item_type))
+
+    def keep(page: Mapping[str, Any]) -> bool:
+        if kind.excluded(page, ex):
+            return False
+        if workspace:
+            return True
+        held = {str(page.get("id") or "")}
+        parent = page.get("parent")
+        if isinstance(parent, Mapping):
+            held |= {str(parent.get(k) or "") for k in ("page_id", "database_id", "data_source_id")}
+        return bool(held & named)
+
+    return keep
+
+
 __all__ = [
     "EXPOSURE_PREVIEW_PAGES",
     "EXPOSURE_TITLE_READS",
+    "SEARCH_PAGE_SIZE",
     "NoText",
+    "PageStoreListing",
     "exposure",
     "fetch",
     "list_for",
+    "listing",
     "lookup",
     "page_id_of",
     "preview",

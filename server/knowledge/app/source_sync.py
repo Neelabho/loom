@@ -1270,7 +1270,9 @@ async def _start_mirrored(
     """Start each mirrored turn in order. Once the phase is out of time, stopped, a turn
     raised, a shared dependency is held or the deployment lease went stale
     (`leader.runs_deployment_part`), none starts; those in flight finish before the phase
-    ends."""
+    ends. A native turn past the document bound is skipped, but an observed source's,
+    whose listings and lists spend none of it: only its fetches wait for a pass with
+    room."""
 
     def stopped() -> bool:
         return (
@@ -1287,12 +1289,13 @@ async def _start_mirrored(
         if stopped():
             return
         if not worker_copied(src):
-            if run.left <= 0:
+            bounded = not is_observed(src)
+            if bounded and run.left <= 0:
                 continue  # past the document bound: skipped without waiting for the others
             await turns.settle(0)
             if stopped():
                 return
-            if run.left > 0:
+            if run.left > 0 or not bounded:
                 await _sync_one(src, run, result)
             continue
         # A worker copy's access checks spend only time, so its turn starts past the
@@ -1627,7 +1630,7 @@ async def _sync_turn(
                 # out a refusal until the pass's end: a turn runs past the pass's start
                 # window.
                 with (
-                    source_draw.sync_scope(src, deadline=_pass_end(run)) as draws,
+                    source_draw.sync_scope(src, deadline=pass_end(run)) as draws,
                     source_unread.collecting(src) as unread,
                 ):
                     try:
@@ -1657,7 +1660,7 @@ async def _sync_turn(
                     # A mirror's copies are retagged in its private scope, never by the
                     # governance pass, under bounds of their own from the turn's end.
                     mirrored = dataclasses.replace(src, mirror=turn.mirror)
-                    await catalog_leg.in_turn(mirrored, pass_end=_pass_end(run))
+                    await catalog_leg.in_turn(mirrored, pass_end=pass_end(run))
                 outcome.error_code = turn.status if _turn_failed(src, turn) else ""
     except leases.LeaseBusy:
         log.info("knowledge_source_sync: %s is being synced by another copy", _cursor_of(src))
@@ -5540,14 +5543,14 @@ def _not_now(
     return ""
 
 
-def _pass_end(run: Pass) -> float:
+def pass_end(run: Pass) -> float:
     """The pass's deadline (time.monotonic()), where the supervisor cuts it."""
     return run.budget.started + float(settings.knowledge_source_sync_max_pass_seconds)
 
 
 def _read_deadline(run: Pass) -> float:
     """When a document's model reads stop: shortly before the pass's deadline."""
-    return _pass_end(run) - _MINE_MARGIN_S
+    return pass_end(run) - _MINE_MARGIN_S
 
 
 def _full_read_s() -> float:
@@ -5889,6 +5892,7 @@ __all__ = [
     "newest_first",
     "open_listing",
     "ours",
+    "pass_end",
     "require_current",
     "retire",
     "retire_absent",

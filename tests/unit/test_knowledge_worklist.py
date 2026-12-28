@@ -36,6 +36,7 @@ from server.knowledge.store import reports as reports_store
 from server.memory.app import worklist as worklist_app
 from server.memory.domain.worklist import KINDS, Caller, Entry
 from server.observability import degradations
+from server.settings import settings
 from tests.unit.ch_fake import RecordingCH
 from tests.unit.withheld_copies import withhold
 
@@ -1023,6 +1024,22 @@ def test_each_observed_source_with_people_waiting_is_one_entry_the_longest_waiti
         "knowledge_source_acl_stale_seconds or the source's declared rate"
     )
     assert asked == [("list", True), ("docs", True), ("idle", True), ("wiki", True)]
+
+
+def test_past_a_day_the_waiting_label_names_only_the_declared_rate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the label names a cadence above what an update takes, or advises raising
+    a bound that no longer raises the largest cadence."""
+    since = datetime.fromisoformat(WAITED)
+    wiki = _slack("wiki", kind="notion", access=OBSERVED_ACCESS, items=[])
+    monkeypatch.setattr(settings, "knowledge_source_acl_stale_seconds", 604_800)
+    for smallest, label in [
+        (86_400, "listing_cadence_s 86400 or more lists everyone waiting"),
+        (90_000, "no cadence a source may set lists everyone: raise the source's declared rate"),
+    ]:
+        waiting = {"wiki": observed_listing.Waiting(since, smallest)}
+        assert _observed_waiting(monkeypatch, [wiki], waiting)[0][2][0].label == label
 
 
 def test_a_count_of_observed_sources_waiting_answers_the_whole_count_and_lists_none(
