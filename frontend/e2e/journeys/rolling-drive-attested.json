@@ -15,8 +15,8 @@
     },
     "kind_options": {
       "include_comments": false,
-      "rolling_days": 28,
-      "rolling_rederive": true
+      "rolling_days": null,
+      "rolling_rederive": null
     },
     "author_tag_types": []
   }

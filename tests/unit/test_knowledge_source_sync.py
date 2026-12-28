@@ -5919,20 +5919,30 @@ def test_a_source_whose_credential_a_job_cannot_open_gives_its_media_up() -> Non
 
 
 class _Revoked:
-    """A rolling source whose token exchange the folder store refuses while `refusing`,
-    and each revocation purge its turns queued: the source, the cause, the time learned
-    and whether the sources lease was held."""
+    """A rolling source (`source`, else a namespace one with `kind_options`) whose token
+    exchange the folder store refuses while `refusing` and leaves unanswered while
+    `unanswered`, and each revocation purge its turns queued: the source, the cause, the
+    time learned and whether the sources lease was held."""
 
-    def __init__(self, world: _World, monkeypatch: pytest.MonkeyPatch, **kind_options: Any):
+    def __init__(
+        self,
+        world: _World,
+        monkeypatch: pytest.MonkeyPatch,
+        source: KnowledgeSource | None = None,
+        **kind_options: Any,
+    ):
         self.world = world
-        self.rolling = _Rolling(world, monkeypatch, **kind_options)
+        self.rolling = _Rolling(world, monkeypatch, source, **kind_options)
         self.refusing = True
+        self.unanswered = False
         self.held = False
         self.below: set[int] = set()
         self.queued: list[tuple[str, str, datetime, bool]] = []
         self.entries: dict[str, Any] = {}
 
         async def _token(account: Any) -> str:
+            if self.unanswered:
+                raise gdrive.VendorError("token exchange: http_503", status=503)
             if self.refusing:
                 raise gdrive.CredentialRefused("token exchange: http_400", status=400)
             return "tok"

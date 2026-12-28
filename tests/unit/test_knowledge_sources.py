@@ -2319,12 +2319,13 @@ def test_a_name_whose_kept_documents_remain_cannot_be_added_again(fake: _Store) 
     assert "delete_documents=true" in str(e.value) and "4 left" in str(e.value)
 
 
-def test_a_name_whose_copies_are_being_purged_is_free_once_they_are_gone(
+def test_a_name_whose_copies_are_being_purged_is_refused_until_the_purge_ends(
     fake: _Store,
 ) -> None:
     """Fails when the name of a removed source whose revocation purge is pending is refused
     as one whose documents were kept, which asks for a removal for good the purge already
-    does, or when the refusal does not say when they go."""
+    does, when the refusal does not say when they go, or when it outlasts the pending
+    entry."""
     asyncio.run(app.handle_knowledge_source_add(_add()))
     src = fake.rows[(ORG, NS, "design-decks")]
     fake.documents["design-decks"] = 4

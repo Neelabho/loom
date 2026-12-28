@@ -228,6 +228,26 @@ def test_a_withdrawal_brings_the_limit_back(
         "sha256": "",
     }
     assert _listed().terms_attested_at == ""
+    window = _listed().kind_options
+    assert (window.rolling_days, window.rolling_rederive) == (28, True)
+
+
+def test_an_attested_source_with_no_window_answers_none(
+    fake: _Store, fleet: dict[str, Any], no_grant_reads: None
+) -> None:
+    """Fails when a source the attestation leaves with no window answers the window's
+    defaults, which a client reads as the 28-day window it no longer keeps, or when one
+    that sets its own window answers none."""
+    _added(fake)
+    out = _run(app.handle_knowledge_source_update(_attest()))
+    for entry in (out, _listed(), _inspected()):
+        options = entry.kind_options
+        assert (options.rolling_days, options.rolling_rederive) == (None, None)
+        assert options.include_comments is False
+    out = _run(app.handle_knowledge_source_update(_update(rolling_days=60)))
+    assert rolling.rolling_of(_stored(fake)) == Rolling(60, True)
+    for entry in (out, _listed(), _inspected()):
+        assert (entry.kind_options.rolling_days, entry.kind_options.rolling_rederive) == (60, True)
 
 
 def test_a_withdrawal_that_leaves_a_window_past_the_limit_is_refused(

@@ -29,7 +29,6 @@ from server.core.naming import SENTINEL
 from server.core.repo_base import _CHClient
 from server.knowledge.app import document_reads, suite_stores
 from server.knowledge.domain import rolling, suite_pins, suites
-from server.knowledge.domain.sources import json_object
 from server.knowledge.domain.suite_pins import Current, PinRef, ToResolve
 from server.knowledge.store import documents
 from server.knowledge.store import sources as sources_store
@@ -134,12 +133,6 @@ async def resolve(
     return [suite_pins.stored(case) for case in planned]
 
 
-def _metadata(row: Mapping[str, Any]) -> dict[str, Any]:
-    """A head's metadata: a dict under the Postgres authority, JSON text on ClickHouse."""
-    raw = row.get("metadata")
-    return raw if isinstance(raw, dict) else json_object(str(raw or ""))
-
-
 async def _refuse_rolling(org: str, namespace: str, wanted: Sequence[ToResolve]) -> None:
     """Refuse the first pin this publish resolves, in case and pin order, that names a
     document of a rolling source, whose terms keep its derived copies a bounded number of
@@ -156,7 +149,7 @@ async def _refuse_rolling(org: str, namespace: str, wanted: Sequence[ToResolve])
     meta: dict[str, dict[str, Any]] = {}
     for part in batched(uris, _BATCH):
         labels = await documents.head_labels(org, namespace, list(part))
-        meta.update((uri, _metadata(row)) for uri, row in labels.items())
+        meta.update((uri, documents.head_metadata(row)) for uri, row in labels.items())
     names = {str(m.get("source_name") or "") for m in meta.values() if rolling.may_be_rolling(m)}
     names.discard("")
     held = {name: await sources_store.get_source(org, namespace, name) for name in sorted(names)}

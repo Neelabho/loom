@@ -18,7 +18,7 @@ from types import MappingProxyType
 from typing import Any
 
 from server.core.errors import BadConfigError
-from server.knowledge.domain import source_fields
+from server.knowledge.domain import rolling, source_fields
 from server.knowledge.domain.discussion import TurnMap, normalize_name
 from server.knowledge.domain.kinds import gdrive, github, linear, notion, recording, slack
 from server.knowledge.domain.kinds.base import (
@@ -42,6 +42,8 @@ from server.knowledge.domain.sources import KnowledgeSource, is_worker_source
 
 AUTHOR_TAG_PREFIX = "author:"
 AUTHOR_TAG_MAX_CHARS = 128  # not a setting: wire contract, an author tag's length
+# The options of a rolling source's window (`rolling.window_of`).
+_WINDOW_KEYS = frozenset({rolling.DAYS_KEY, rolling.REDERIVE_KEY})
 
 SPECS: Mapping[str, KindSpec] = MappingProxyType(
     {
@@ -146,11 +148,18 @@ def entry_options(src: KnowledgeSource) -> dict[str, Any] | None:
     """A source entry's `kind_options`: each option the kind declares that a source of
     its items takes (`items_take`), as its `answer` gives its value (`option`), never a
     stored key the kind does not declare; None for a source that takes none
-    (`takes_options`)."""
+    (`takes_options`). A source of a rolling kind that keeps no window (attested, with no
+    `rolling_days` of its own: `rolling.rolling_of`) answers its window's options null,
+    since their defaults would read as a window it does not keep."""
     found = SPECS.get(src.kind)
     if found is None or not _takes(src):
         return None
-    return {o.key: o.answer(option(src, o.key)) for o in found.options if items_take(o, src.items)}
+    windowless = rolling.rolling_kind(src.kind) and rolling.rolling_of(src) is None
+    return {
+        o.key: None if windowless and o.key in _WINDOW_KEYS else o.answer(option(src, o.key))
+        for o in found.options
+        if items_take(o, src.items)
+    }
 
 
 def author_tags_on(src: KnowledgeSource, item_type: str) -> bool:

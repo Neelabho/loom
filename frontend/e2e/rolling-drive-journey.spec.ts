@@ -85,6 +85,8 @@ test("a rolling Drive source keeps no copy past its window, purges every copy wi
     if (!state.attested) return row;
     return {
       ...row,
+      // An attested source that sets no window answers none.
+      kind_options: journeyAnswer("rolling-drive-attested.json").kind_options,
       terms_attested_at: ATTESTED,
       removal_purges: false,
       contract: (cardAnswer(true).sources as Json[])[0].contract,
@@ -171,6 +173,9 @@ test("a rolling Drive source keeps no copy past its window, purges every copy wi
     // Mode, capability ceiling, terms ceiling, admin choice: the window is the choice.
     expect(await modeRow(details)).toEqual(["none", "none", "rolling (30 days)", `rolling (${WINDOW} days)`]);
     await expect(details.getByText("Its rolling window sets its mode.")).toBeVisible();
+    await expect(valueOf(overview(details), "Derived copies")).toHaveText(
+      `Copies re-derived before they are ${WINDOW} days old`,
+    );
     await expect(valueOf(overview(details), "Terms")).toHaveText("Derived copies kept at most 30 days");
     await expect(valueOf(details.getByRole("region", { name: "Contract" }), "Terms")).toHaveText("bounded (30 days)");
     await expect(valueOf(overview(details), "Decision mining")).toHaveText("Off: rolling sources are not mined");
@@ -227,7 +232,8 @@ test("a rolling Drive source keeps no copy past its window, purges every copy wi
   await expect(page.getByRole("button", { name: "Publish (1)", exact: true })).toBeVisible();
 
   // An org admin records the content owner's permission, sent only once it is confirmed:
-  // the terms ceiling is lifted and the admin's choice is no longer the window.
+  // the terms ceiling is lifted, the admin's choice is no longer the window, and the source
+  // keeps no window.
   await openSources(page);
   await page.getByRole("button", { name: `Actions for ${NAME}` }).click();
   await page.getByRole("menuitem", { name: "Record terms attestation" }).click();
@@ -248,5 +254,6 @@ test("a rolling Drive source keeps no copy past its window, purges every copy wi
   await inDetails(page, async (details) => {
     expect(await modeRow(details)).toEqual(["none", "none", "index", "Use computed"]);
     await expect(valueOf(overview(details), "Terms")).toHaveText("No limit (attested Dec 2, 2026)");
+    await expect(valueOf(overview(details), "Derived copies")).toHaveCount(0);
   });
 });

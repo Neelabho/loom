@@ -1218,8 +1218,8 @@ export function isRolling(s: Pick<KnowledgeSource, "kind" | "worker_subject">): 
   return ROLLING_KINDS.includes(s.kind) && !s.worker_subject;
 }
 
-/** A shared Drive source's window as stored; null for any other source, and from a server
- *  that does not answer it. */
+/** A shared Drive source's window as stored; null for any other source, one that keeps no
+ *  window, and from a server that does not answer it. */
 export function rollingChoice(
   s: Pick<KnowledgeSource, "kind" | "worker_subject" | "kind_options">,
 ): { days: number; rederive: boolean } | null {
@@ -1231,6 +1231,20 @@ export function rollingChoice(
 /** The most days of an attested Drive source's window: the attestation lifts the terms'
  *  30-day limit (`rolling.MAX_ATTESTED_DAYS`). */
 export const ROLLING_DAYS_ATTESTED_MAX = 365;
+
+/** The days field's help on an attested source that keeps no window. */
+export const ROLLING_NO_WINDOW_HELP = `No window: copies are kept with no age limit. Set ${ROLLING_DAYS_MIN} to ${ROLLING_DAYS_ATTESTED_MAX} days to derive each copy again before it is that old.`;
+
+/** A shared Drive source's window as its edit form holds it: `rollingChoice`, or no days on
+ *  an attested source that keeps no window, whose empty field a value fills to start one
+ *  (re-derived, the server's default); null for a source with no window to set. */
+export function rollingForm(
+  s: Pick<KnowledgeSource, "kind" | "worker_subject" | "kind_options" | "terms_attested_at">,
+): { days: number | null; rederive: boolean } | null {
+  const choice = rollingChoice(s);
+  if (choice !== null || !isRolling(s) || s.kind_options == null || !termsAttested(s)) return choice;
+  return { days: null, rederive: true };
+}
 
 /** The most days a source's window may be: `ROLLING_DAYS_MAX`, or with a terms attestation
  *  `ROLLING_DAYS_ATTESTED_MAX`. */

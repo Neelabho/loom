@@ -2798,13 +2798,16 @@ class KnowledgeSourceKindOptions(ClosedModel):
         description="gdrive only: the rolling window in days, 2 to 30: each copy derived from "
         "a file is fetched and derived again before it is this old. The maximum of 365 applies "
         "only to a source holding a terms attestation; without one, a window past 30 is refused "
-        "(BAD_CONFIG). Default 28; null keeps the stored value on update.",
+        "(BAD_CONFIG). Default 28; null keeps the stored value on update. Answered null for a "
+        "source holding a terms attestation that sets no window, which keeps its copies with "
+        "none.",
     )
     rolling_rederive: bool | None = Field(
         default=None,
         description="gdrive only: whether a copy is fetched and derived again before its "
         "rolling_days window ends; false (strict) derives none again, so a copy changes "
-        "only when its file does. Default true; null keeps the stored value on update.",
+        "only when its file does. Default true; null keeps the stored value on update. "
+        "Answered null, as rolling_days is, for a source that keeps no window.",
     )
     terms_attestation: KnowledgeSourceTermsAttestation | None = Field(
         default=None,

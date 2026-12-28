@@ -5937,7 +5937,8 @@ the permission's reference in at most 500 characters. The source row keeps when 
 recorded and the SHA-256 of the reference, never its text; the update's audit row is the
 one record of the reference. The attestation lifts the 30-day limit: `rolling_days` may
 then be up to 365, and a source that sets none keeps its copies as any source does (its
-card reads `index`), is no longer rolling and may be mined. `terms_attested_at` on
+card reads `index`), is no longer rolling and may be mined; its entry answers
+`kind_options.rolling_days` and `rolling_rederive` null. `terms_attested_at` on
 `knowledge.source.list` and `.inspect` says when; `kind_options.terms_attestation` is
 always null in an answer. `{"reference": ""}` withdraws it and brings the limit back; a
 withdrawal from a source whose `rolling_days` is above 30 is refused with `BAD_CONFIG`

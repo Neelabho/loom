@@ -53,6 +53,7 @@ import {
   isRolling,
   rollingChoice,
   rollingDaysProblem,
+  rollingForm,
   rollingDaysValid,
   rollingAgeLine,
   rollingLine,
@@ -1340,6 +1341,27 @@ describe("a rolling Drive source", () => {
     expect(rollingChoice({ kind: "gdrive", kind_options: null })).toBeNull();
     expect(rollingChoice({ kind: "gdrive", kind_options: { include_comments: true } })).toBeNull();
     expect(rollingChoice({ kind: "slack", kind_options: { rolling_days: 14 } })).toBeNull();
+  });
+
+  // Fails when an attested source that keeps no window reads as one with a window, in its
+  // details or its edit form, or when one that sets its own window loses it.
+  it("answers no window, and an empty days field, for an attested source that keeps none", () => {
+    const attested = {
+      kind: "gdrive",
+      credential_mode: "shared" as const,
+      terms_attested_at: "2026-12-02T09:00:00Z",
+      kind_options: { include_comments: false, rolling_days: null, rolling_rederive: null },
+    };
+    expect(rollingChoice(attested)).toBeNull();
+    expect(rollingLine(attested)).toBe("");
+    expect(rollingForm(attested)).toEqual({ days: null, rederive: true });
+    const windowed = { ...attested, kind_options: { rolling_days: 60, rolling_rederive: false } };
+    expect(rollingForm(windowed)).toEqual({ days: 60, rederive: false });
+    expect(rollingLine(windowed)).toBe("60-day window; copies are not re-derived");
+    // No attestation, no options, or another kind: no form to fill.
+    expect(rollingForm({ ...attested, terms_attested_at: "" })).toBeNull();
+    expect(rollingForm({ ...attested, kind_options: null })).toBeNull();
+    expect(rollingForm({ ...attested, kind: "notion" })).toBeNull();
   });
 
   it("keeps a window of 2 to 30 days, or to 365 with a terms attestation", () => {

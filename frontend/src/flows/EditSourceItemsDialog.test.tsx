@@ -416,6 +416,34 @@ describe("EditSourceItemsDialog", () => {
     });
   });
 
+  // Fails when an attested source that keeps no window is shown the default window, which
+  // a save would send as one it never chose, or cannot start a window of its own.
+  it("shows an attested Drive source with no window an empty days field that starts one", async () => {
+    open({
+      ...SOURCE,
+      credential_mode: "shared" as const,
+      owned_by_caller: false,
+      access: "namespace" as const,
+      mine_decisions: false,
+      terms_attested_at: "2026-12-01T00:00:00+00:00",
+      kind_options: { author_tags: null, include_comments: false, rolling_days: null, rolling_rederive: null },
+    });
+    const days = screen.getByRole("spinbutton", { name: "Rolling window (days)" });
+    expect(days).toHaveValue(null);
+    expect(days).toHaveAttribute("max", "365");
+    expect(screen.getByText(/^No window: copies are kept with no age limit\./)).toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: "Re-derive copies within the window" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Review changes" })).toBeDisabled();
+    fireEvent.input(days, { target: { value: "45" } });
+    expect(screen.getByRole("switch", { name: "Re-derive copies within the window" })).toBeChecked();
+    await review();
+    expect(await screen.findByText(/rolling window set to 45 days/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(updateKnowledgeSource).toHaveBeenCalledExactlyOnceWith(NS, "notes", {
+      kind_options: { rolling_days: 45 },
+    });
+  });
+
   it("sets a page store source's unshare bound in hours and minutes, and says what a refusal names", async () => {
     const pages = {
       ...SOURCE,

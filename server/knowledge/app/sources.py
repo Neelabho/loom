@@ -4172,8 +4172,8 @@ async def _require_unpurged(
     org: str, namespace: str, name: str, earlier: KnowledgeSource | None, documents: int
 ) -> None:
     """Refuse the name of a removed source whose copies a pending revocation purge deletes
-    for good (SOURCE_DELETE_PENDING): the name is free once they are gone, by the entry's
-    due time, with no removal of them to ask for."""
+    for good (SOURCE_DELETE_PENDING), with no removal of them to ask for: the refusal lasts
+    while the purge entry is pending, which names its due time."""
     if earlier is None:
         return
     found = await revocation_queue.of_sources(org, namespace, [earlier.source_id])
@@ -4182,7 +4182,7 @@ async def _require_unpurged(
         raise ValidationError(
             f"copies of the removed source {name!r} are being purged ({documents} left, due "
             f"by {entry.due_by.isoformat()}); register the new source under another name, or "
-            "once they are gone",
+            "once the purge ends",
             code="SOURCE_DELETE_PENDING",
         )
 
@@ -4678,10 +4678,11 @@ def _require_unshare_held(bound_s: int, smallest: int, listing: int) -> None:
 
 
 def _require_unserved_update(src: KnowledgeSource, input: KnowledgeSourceUpdateInput) -> None:
-    """The checks of an update of a mirrored or worker source (not `domain.served`), made
-    before its credential mode's branch: mining turned on, judged on the kind options it
-    holds (a served source's is judged on those the update leaves it, `_update_options`);
-    a worker source, refused; and a `repo`, which a mirrored source does not take."""
+    """The checks of an update of a source this build does not serve as namespace-wide
+    (mirrored, connected, crawl or worker: not `domain.served`), made before its credential
+    mode's branch: mining turned on, judged on the kind options it holds (a served source's
+    is judged on those the update leaves it, `_update_options`); a worker source, refused;
+    and a `repo`, which a source kept in the mirror does not take."""
     _require_mined(src, input.mine_decisions)
     _require_native(src)
     if input.repo is not None:
