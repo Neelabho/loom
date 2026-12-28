@@ -874,10 +874,10 @@ describe("Present to", () => {
     const shown = await section();
     expect(shown).toHaveTextContent("Listing your account for the first time");
     expect(shown).toHaveTextContent(
-      "Listed Dec 20, 08:00 UTC · 120 stored · 3 held back: only you can open them, and you did not opt in to storing them",
+      "Listed Dec 20, 08:00 UTC · 120 stored · 3 held back: no other presenter lists them, and you did not opt in to storing them",
     );
     expect(shown).toHaveTextContent(
-      "Listed Dec 21, 09:30 UTC · 40 stored · 2 held back: only you can open them, and this source stores none of those",
+      "Listed Dec 21, 09:30 UTC · 40 stored · 2 held back: no other presenter lists them, and this source stores none of those",
     );
     expect(shown).not.toHaveTextContent("readable");
     expect(shown).toHaveTextContent("Presented, waiting to be listed");

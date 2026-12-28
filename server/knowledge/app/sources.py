@@ -4524,6 +4524,23 @@ async def _require_kind_options_settable(
             await source_probes.require_boards_readable(_stored_credential(src))
 
 
+# The access of the kind options only an observed source takes.
+_OBSERVED_ONLY = frozenset({domain.OBSERVED_ACCESS})
+
+
+def _observed_options_alone(src: KnowledgeSource, input: KnowledgeSourceUpdateInput) -> bool:
+    """Whether `input` updates the observed `src` and sends nothing but kind options only
+    an observed source takes (its listing cadence, its single-presenter offer): this
+    build's listing pass reads them and no read path does, so it takes them, while every
+    other change of an observed source waits for the build that serves its reads
+    (`_require_served`)."""
+    sent = sent_options(input.kind_options)
+    if not (sent and domain.is_observed(src)) or domain.changed_fields(input) - {"kind_options"}:
+        return False
+    specs = (kinds.option_spec(src.kind, k) for k in sent)
+    return all(o is not None and o.for_access == _OBSERVED_ONLY for o in specs)
+
+
 def _require_access_options(kind: str, access: str | None, options: Mapping[str, Any]) -> None:
     """The kind options only a source of some access takes (`kinds.access_takes`), such
     as an observed source's listing cadence and single-presenter offer, on a source of
@@ -4630,7 +4647,8 @@ async def _update(
 
         return await update(src, input)
     await require_source_admin(input.org, input.namespace)
-    _require_served(src)
+    if not _observed_options_alone(src, input):
+        _require_served(src)
     _require_supported_recording_provider(src)
     if src.kind == "slack":
         from server.knowledge.app import slack_sources

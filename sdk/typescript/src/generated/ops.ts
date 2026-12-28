@@ -15788,9 +15788,9 @@ export interface KnowledgeSourcePresentable {
   readable_from?: string | null;
   /** Items your last complete listing holds that the source stores, under your presenter set. */
   readable_count?: number;
-  /** Items only you list that the source holds back unstored, because you did not opt in to storing them (single_presenter_opt_in). */
+  /** Items no other presenter lists that the source holds back unstored, because you did not opt in to storing them (single_presenter_opt_in). */
   held_back_count?: number;
-  /** Whether you opted in to storing the items only you can open. */
+  /** Whether you opted in to storing the items no other presenter lists. */
   single_presenter_opt_in?: boolean;
   /** Whether the source offers that opt-in (its single_presenter_offer kind option): while it does not, the items only one presenter opens are held back whatever you */
   single_presenter_offered?: boolean;

@@ -3967,15 +3967,19 @@ prerequisite in `red` and the setting in `setting`, while
 As for a mirrored source, the choice holds for the source's life.
 
 Each sync pass lists the source's presenters through their own accounts: a presenter at
-once until their first listing completes, then every `listing_cadence_s` seconds, a kind
-option an observed source alone takes (default 1,800; 900 to 86,400 on the wire). The
+once until their first listing completes or fails, then `listing_cadence_s` seconds after
+their last listing, a kind option an observed source alone takes (default 1,800; 900 to
+86,400 on the wire). The
 cadence used is at least the sync interval
 (`LOOM_KNOWLEDGE_SOURCE_SYNC_INTERVAL_SECONDS`) and at most half of
 `LOOM_KNOWLEDGE_SOURCE_ACL_STALE_SECONDS`. An add or update with a cadence above that
 half is refused 422 `BAD_CONFIG`, `reason: kind_options`, and one below the smallest
 cadence the source's rate can list every presenter at is refused 422
-`cadence_unmeetable`, with that cadence in `smallest_s`. The rate is checked against the
-requests each presenter's last complete listing sent, lookups included, in the part of
+`cadence_unmeetable`, with that cadence in `smallest_s`. An update of an observed source
+takes `listing_cadence_s` and `single_presenter_offer` sent alone; any other change of it
+answers 422 `SOURCE_NOT_SERVED` until the build that serves its reads. The rate is
+checked against the requests each presenter's last complete listing sent, lookups
+included, in the part of
 each sync interval a pass's mirrored sources start in, where the source's listings run.
 The check takes that part to be the source's own: the deployment's other mirrored sources
 start their turns in it too, and where they take it the source's listings fall behind,
@@ -3989,7 +3993,9 @@ and that presenter took it: the `single_presenter_offer` kind option, which an o
 source alone takes, is on by default, and set false it holds every such item back
 whatever a presenter chose. A synced block whose content lives on another page is left
 out of an observed copy, and a mention of a page or database reads `[a linked page]` in
-place of its title, since that page may be one only the fetching presenter opens. An
+place of its title, since that page may be one only the fetching presenter opens; each is
+counted in the copy's `skipped_blocks`, as the page store's sync counts what it leaves
+out. An
 item given up, such as a page past the size bound, is tried again only at a full listing
 (`LOOM_KNOWLEDGE_SOURCE_SYNC_FULL_INTERVAL_SECONDS`) or on a full sync request.
 Every pass brings each copy's list to its presenter set before it fetches anything: a

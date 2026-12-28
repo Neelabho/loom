@@ -29,7 +29,7 @@ from server.knowledge.domain.kinds import (
     NativeDocument,
 )
 from server.knowledge.domain.kinds import notion as kind
-from server.knowledge.domain.observed import FetchFailure
+from server.knowledge.domain.observed import Fetched, FetchFailure
 from server.knowledge.domain.sources import SYNC_WORKER_ACTOR, KnowledgeSource
 from server.knowledge.store import sources as store
 from server.settings import settings
@@ -548,7 +548,8 @@ async def test_a_fetch_composes_the_page_as_the_sync_writes_it_and_writes_nothin
         _source([{"type": "workspace"}]), turn, item, uri, read, datetime.now(UTC)
     )
     fetched = await notion_paths.fetch(X, _bare(P))
-    assert written == [fetched] and fetched.source_uri == _url(P)
+    assert written == [fetched.doc] and fetched.doc.source_uri == _url(P)
+    assert fetched.left_out == read.skipped
     with pytest.raises(notion.NotFound):
         await notion_paths.fetch(Y, _url(P))
 
@@ -574,7 +575,8 @@ async def test_a_fetch_leaves_out_a_synced_copy_whose_content_is_another_page_s(
     ]
     fake.blocks[original] = [paragraph("Text only the original's page holds.")]
     fetched = await notion_paths.fetch(X, _url(P))
-    assert "Own text." in fetched.text and "original's page" not in fetched.text
+    assert "Own text." in fetched.doc.text and "original's page" not in fetched.doc.text
+    assert fetched.left_out == {"synced_block": 1}
     assert f"/blocks/{original}/children" not in fake.paths()
     read = await pages.read_blocks(TOKEN, P)
     assert "original's page" in read.markdown
@@ -612,10 +614,13 @@ async def test_a_fetch_leaves_out_the_title_of_a_page_its_mention_names(fake: Pa
         "rich_text": [_mention("database", "Board minutes")],
     }
     fetched = await notion_paths.fetch(X, _url(P))
-    assert "Acquisition plan" not in fetched.text and "Board minutes" not in fetched.text
-    assert f"See {kind.MENTION_LEFT_OUT}Ada" in fetched.text
-    assert f"Related: {kind.MENTION_LEFT_OUT}" in fetched.text
-    assert "notion.so" not in fetched.text
+    text = fetched.doc.text
+    assert "Acquisition plan" not in text and "Board minutes" not in text
+    assert f"See {kind.MENTION_LEFT_OUT}Ada" in text
+    assert f"Related: {kind.MENTION_LEFT_OUT}" in text
+    assert "notion.so" not in text
+    # The mention in the blocks and the one in the properties.
+    assert fetched.left_out == {pages.MENTION_SKIPPED: 2}
     read = await pages.read_blocks(X, P, other_pages=False)
     assert read.skipped == {pages.MENTION_SKIPPED: 1}
     read = await pages.read_blocks(TOKEN, P)
@@ -723,7 +728,7 @@ def test_the_listing_functions_keep_their_signatures() -> None:
         },
         "lookup": {"presenter_conn": Credential, "address": str, "return": bool},
         "private_to_one": {"item": ListedItem, "return": bool | None},
-        "fetch": {"presenter_conn": Credential, "address": str, "return": NativeDocument},
+        "fetch": {"presenter_conn": Credential, "address": str, "return": Fetched},
     }
     assert inspect.isasyncgenfunction(notion_paths.list_for)
 

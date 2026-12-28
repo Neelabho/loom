@@ -2627,9 +2627,12 @@ Causes and remedies:
   upstream, or the upstream refuses or rate-limits their requests. Each listing runs on the
   presenter's own credential's budget; the person reconnects, or presents again through a
   new connection.
-- The cadence is too slow for the bound: a source lists each presenter at most every
-  `cadence_s`, at most half of `LOOM_KNOWLEDGE_SOURCE_ACL_STALE_SECONDS` and at least
-  `LOOM_KNOWLEDGE_SOURCE_SYNC_INTERVAL_SECONDS`. Lower `kind_options.listing_cadence_s`.
+- The sync interval is above half the bound: the cadence used (`cadence_s`) is at most
+  half of `LOOM_KNOWLEDGE_SOURCE_ACL_STALE_SECONDS` but never below
+  `LOOM_KNOWLEDGE_SOURCE_SYNC_INTERVAL_SECONDS`, since a listing runs in a sync pass, so
+  where the interval is above that half a presenter's listings can start more than the
+  bound apart. Lower the interval or raise the bound; `kind_options.listing_cadence_s`
+  changes nothing here.
 - Many first listings at once: presenters wait for their first complete listing
   (`in_progress`) after a source was added; the share falls as those listings complete.
 - Other mirrored sources take the pass's mirrored phase: the rate check takes the phase to

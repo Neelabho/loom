@@ -8,8 +8,8 @@ process runs `observed.LISTING_MIGRATION`, so no listing or set row names a pers
 a process whose erasure knows neither table could run one. It first admits the waiting
 presenters the source's rate can list at its cadence, in the order they presented
 (`observed.admitted`), the rate checked against the requests each presenter's last
-complete listing sent. Then it lists each presenter that is due: one whose first listing
-has not completed at once, every other one a cadence after their last listing. Before a
+complete listing sent. Then it lists each presenter that is due: at once until their
+first listing completes or fails, then a cadence after their last listing. Before a
 presenter's listing it reads the person's own standing (`presenters.still_presents`): one
 who is deactivated or no longer reads the collection is set `stopped` and their account
 makes no request; a failed read skips them for the pass and leaves their row, so their
@@ -30,24 +30,25 @@ reaches them. Every listing no presenter row names that began before the pass is
 (`store.delete_superseded`).
 
 Then the source's current listings are read back whole, grouped by address, in one
-streamed statement (`store.current_addresses`). An item only one presenter lists, or one
-the kind reports private to one person, is held back unstored unless the source offers
-the single-presenter opt-in and that presenter took it. Every other item's presenter set
-is interned (`store.write_sets`) before any copy names it. Every stored copy's list is
-then brought, with no embedding and only where it changed, to its item's set, or to
-unread, which admits nobody, while no current listing holds the item or holds it only
-held back; a copy whose revision changed takes only what its stored list and its set
-both admit until its fetch writes the set. Only then is each listed item synced as the
-kind's sync syncs it (`sync.sync_item`): a copy at the listed revision is skipped unless
-it is not searchable, marked to be fetched again or read too soon after its revision for
-the kind (`ListingAdapter.refetch`), and every other item is fetched once, through the
-first presenter that listed it, and written as the kind's sync writes it, so the pass's
-bound stops fetches and never a list. A pass whose fetches all ran retires
-every copy no current listing holds, or holds only held back: every copy once nobody
-presents. A listing of nothing where the last one listed items fails and stays out of
-the current listings, so it retires nothing. The presenter rows are written under the
-namespace's sources lease, each only when no present or stop wrote it since the pass
-read it, so a person's own act always wins.
+streamed statement (`store.current_addresses`), and the wait of each item they do not
+hold is dropped. An item only one presenter lists, or one the kind reports private to
+one person, is held back unstored unless the source offers the single-presenter opt-in
+and that presenter took it. Every other item's presenter set is interned
+(`store.write_sets`) before any copy names it. Every stored copy's list is then brought,
+with no embedding and only where it changed, to its item's set, or to unread, which
+admits nobody, while no current listing holds the item or holds it only held back; a
+copy whose revision changed takes only what its stored list and its set both admit
+until its fetch writes the set. Only then is each listed item synced as the kind's sync
+syncs it (`sync.sync_item`): a copy at the listed revision is skipped unless it is not
+searchable, marked to be fetched again or read too soon after its revision for the kind
+(`ListingAdapter.refetch`), and every other item is fetched once, through the first
+presenter that listed it, and written as the kind's sync writes it, with what its
+composition left out, so the pass's bound stops fetches and never a list. A pass whose
+fetches all ran retires every copy no current listing holds, or holds only held back:
+every copy once nobody presents. A listing of nothing where the last one listed items
+fails and stays out of the current listings, so it retires nothing. The presenter rows
+are written under the namespace's sources lease, each only when no present or stop wrote
+it since the pass read it, so a person's own act always wins.
 """
 
 from __future__ import annotations
@@ -84,6 +85,7 @@ from server.knowledge.app import (
 from server.knowledge.app import source_sync as sync
 from server.knowledge.app import source_sync_mirror as mirror_turn
 from server.knowledge.app.in_flight import InFlight
+from server.knowledge.app.source_sync_notion import SKIPPED_BLOCKS, count_skipped
 from server.knowledge.app.sources import sources_lease
 from server.knowledge.domain import access_list, failures, observed
 from server.knowledge.domain.kinds import ListedItem, NativeDocument
@@ -197,8 +199,7 @@ def _rate_rps(src: KnowledgeSource, adapter: Adapter) -> float:
 
 def _due(row: store.PresenterRow, cadence_s: int, now: datetime) -> bool:
     """Whether a presenting row's listing is due: at once until their first listing
-    completes and has not failed since the last pass, else a cadence after their last
-    listing, complete or failed."""
+    completes or fails, then a cadence after their last listing, complete or failed."""
     tried = [row.listing_failed_at] if row.listing_failed_at is not None else []
     if row.complete_pass:
         tried.append(row.last_complete_listing_at)
@@ -319,6 +320,8 @@ async def run_pass(
     and retire (the module's docstring), recording what it did in `result`; the standings
     of the presenters whose listing is not due are read from `standings_from` on."""
     adapter = adapter_for(src)
+    # What the copies this pass writes left out, by type: replaced each pass.
+    result.kind_state[SKIPPED_BLOCKS] = {}
     rows = {r.person: r for r in await store.source_rows(src.org, src.source_id)}
     p = _Pass(src, adapter, run, result, rows, standings_from)
     copies = await sync.stored_copies_with_room(src, result)
@@ -630,16 +633,19 @@ class _Counts:
 
 async def _store_current(p: _Pass, copies: Mapping[str, dict[str, str]]) -> _Counts:
     """Store what the source's current listings hold, read once
-    (`store.current_addresses`): intern the sets of the items not held back, bring every
-    stored copy's list to its item's set (`_Plan`), sync each listed item
-    (`_sync_listed`), then retire every stored copy the listings do not hold. Every list
-    is written before any fetch, whatever the fetches meet: a fetch the pass's bound or a
-    hold refuses stops the syncing alone, and leaves the retirements to a later pass.
-    `copies`: the searchable stored copies by item id. The counts of what each
-    presenter's listing holds."""
+    (`store.current_addresses`): drop the wait of every item none holds, intern the sets
+    of the items not held back, bring every stored copy's list to its item's set
+    (`_Plan`), sync each listed item (`_sync_listed`), then retire every stored copy the
+    listings do not hold. Every list is written before any fetch, whatever the fetches
+    meet: a fetch the pass's bound or a hold refuses stops the syncing alone, and leaves
+    the retirements to a later pass. `copies`: the searchable stored copies by item id.
+    The counts of what each presenter's listing holds."""
     counts = _Counts()
     current = await store.current_addresses(p.src.org, p.src.source_id)
     p.result.documents_seen = len(current)
+    # The read is whole every pass, so an item it lacks is gone and its wait says nothing.
+    listed_ids = {p.adapter.item_id(a.address) for a in current}
+    p.result.waits = {k: v for k, v in p.result.waits.items() if k in listed_ids}
     offered = observed.single_presenter_offered(p.src)
     kept = [a for a in current if not _held_back(p, a, counts, offered=offered)]
     sets = {a.set_id: a.presenters for a in kept}
@@ -799,11 +805,7 @@ async def _sync_listed(
         return True
     prior = copies.get(item_id)
     f = {"id": item_id, "modifiedTime": _revision_of(a, prior)}
-    refetch = (
-        prior is not None
-        and prior["source_uri"] == uri
-        and p.adapter.refetch(prior, f["modifiedTime"])
-    )
+    refetch = prior is not None and p.adapter.refetch(prior, f["modifiedTime"])
     via: list[tuple[store.PresenterRow, CheckedAccess]] = []
 
     async def opened() -> str:
@@ -845,11 +847,11 @@ async def _fetched(
     read_at = utc_now()
     try:
         with _presenter_scope(p, row):
-            doc = await p.adapter.fetch(access, address)
+            fetched = await p.adapter.fetch(access, address)
     except Exception as e:  # noqa: BLE001 — one item's fetch must not stop the others
         return _fetch_failed(p, f, row.person, e)
-    doc = dataclasses.replace(doc, source_uri=uri, access=target)
-    return await _write(p, f, doc, read_at)
+    doc = dataclasses.replace(fetched.doc, source_uri=uri, access=target)
+    return await _write(p, f, doc, fetched.left_out, read_at)
 
 
 def _fetch_failed(p: _Pass, f: dict[str, Any], person: str, error: Exception) -> str:
@@ -887,13 +889,22 @@ async def _fetcher(
     return (row, access) if access is not None else None
 
 
-async def _write(p: _Pass, f: dict[str, Any], doc: NativeDocument, read_at: datetime) -> str:
-    """Write a fetched item as the kind's sync writes it (`native_write.write_native`)."""
+async def _write(
+    p: _Pass,
+    f: dict[str, Any],
+    doc: NativeDocument,
+    left_out: Mapping[str, int],
+    read_at: datetime,
+) -> str:
+    """Write a fetched item as the kind's sync writes it (`native_write.write_native`),
+    with its read time and what its composition left out (`left_out`), which a written
+    copy adds to the turn's (`source_sync_notion.count_skipped`)."""
     await sync.require_current(p.src)
+    metadata: dict[str, Any] = {"read_at": sync.stamp_of(read_at)}
+    if left_out:
+        metadata[SKIPPED_BLOCKS] = dict(left_out)
     try:
-        written = await native_write.write_native(
-            p.src, doc, extra_metadata={"read_at": sync.stamp_of(read_at)}
-        )
+        written = await native_write.write_native(p.src, doc, extra_metadata=metadata)
     except ChecksRequiredError as e:
         return sync.hold_for_checks(f, p.result, e)
     except ValidationError as e:
@@ -902,6 +913,8 @@ async def _write(p: _Pass, f: dict[str, Any], doc: NativeDocument, read_at: date
     except Exception as e:  # noqa: BLE001 — one item's write must not stop the others
         reason = failures.failed_reason("write_failed", e)
         return sync.wait(f, p.result, reason, type(e).__name__)
+    if written == "written":
+        count_skipped(p.result, left_out)
     return sync.counted(p.result, written == "written")
 
 

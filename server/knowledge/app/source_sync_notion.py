@@ -43,6 +43,7 @@ from __future__ import annotations
 import functools
 import json
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -649,16 +650,21 @@ async def write_page(
 ) -> str:
     """Write a page read at `read_at` as its copy (`kinds.notion.page_document`): given up
     when it gets none (`unwritten`). A written page's blocks left out are added to the
-    turn's `skipped_blocks`."""
+    turn's (`count_skipped`)."""
     doc = kind.page_document(f, read.blocks, read.markdown, read.spans, uri=uri)
     if reason := unwritten(doc):
         return sync.give_up(f, result, reason)
     outcome = await _write(src, result, f, doc, read.skipped, read_at)
     if outcome == "written":
-        turn_skipped = result.kind_state.setdefault(SKIPPED_BLOCKS, {})
-        for block_type, n in read.skipped.items():
-            turn_skipped[block_type] = turn_skipped.get(block_type, 0) + n
+        count_skipped(result, read.skipped)
     return outcome
+
+
+def count_skipped(result: sync.TurnResult, skipped: Mapping[str, int]) -> None:
+    """Add the blocks a written copy left out, by type, to the turn's `skipped_blocks`."""
+    turn_skipped = result.kind_state.setdefault(SKIPPED_BLOCKS, {})
+    for block_type, n in skipped.items():
+        turn_skipped[block_type] = turn_skipped.get(block_type, 0) + n
 
 
 def _exact_hash(f: dict[str, Any], content: str, skipped: dict[str, int]) -> str:
@@ -758,8 +764,10 @@ __all__ = [
     "MAX_BLOCK_REQUESTS",
     "MENTION_SKIPPED",
     "SETTLE_S",
+    "SKIPPED_BLOCKS",
     "TurnStop",
     "block_page",
+    "count_skipped",
     "fail_turn",
     "page_item",
     "read_blocks",

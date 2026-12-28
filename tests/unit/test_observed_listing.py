@@ -22,7 +22,9 @@ deleted; a cadence the rate cannot meet, or one past half the listing bound, tak
 copy at its listed revision that is not searchable, or is marked to be fetched again,
 left unfetched, or a current one fetched or its presenter's account opened; a pass short
 of time that reads the same people's standings again; an item counted stored before its
-copy is; a pass that lists while not every process can erase what it writes.
+copy is; a copy written without what its fetch left out, or a turn that does not count
+it; the wait of an item no current listing holds kept; a pass that lists while not every
+process can erase what it writes.
 """
 
 from __future__ import annotations
@@ -50,7 +52,7 @@ from server.knowledge.app import connected_accounts, native_write, notion_paths,
 from server.knowledge.app import observed_listing as listing
 from server.knowledge.app import source_sync as sync
 from server.knowledge.app import source_sync_mirror as mirror_turn
-from server.knowledge.domain import access_list, observed
+from server.knowledge.domain import access_list, failures, observed
 from server.knowledge.domain import sources as domain
 from server.knowledge.domain.kinds import ListedItem, NativeDocument
 from server.knowledge.domain.kinds.base import SINGLE_PRESENTER_OFFER
@@ -107,8 +109,9 @@ class Kind:
     lookups: dict[str, bool] = dataclasses.field(default_factory=dict)
     lookup_fails: bool = False
     private: dict[str, bool | None] = dataclasses.field(default_factory=dict)
-    # What a fetch of an address raises.
+    # What a fetch of an address raises, and what its composition left out.
     fetch_raises: dict[str, Exception] = dataclasses.field(default_factory=dict)
+    left_out: dict[str, dict[str, int]] = dataclasses.field(default_factory=dict)
     # Each request by person: ("list" | "lookup" | "fetch", address).
     calls: list[tuple[str, str, str]] = dataclasses.field(default_factory=list)
 
@@ -133,12 +136,12 @@ class Kind:
     def private_to_one(self, item: ListedItem) -> bool | None:
         return self.private.get(item.address)
 
-    async def fetch(self, presenter_conn: Any, address: str) -> NativeDocument:
+    async def fetch(self, presenter_conn: Any, address: str) -> observed.Fetched:
         self.calls.append((presenter_conn.person, "fetch", address))
         _drawn()
         if address in self.fetch_raises:
             raise self.fetch_raises[address]
-        return NativeDocument(
+        doc = NativeDocument(
             source_uri=address,
             item_id=_item_id(address),
             title="Page",
@@ -157,6 +160,7 @@ class Kind:
             access=None,
             counts={},
         )
+        return observed.Fetched(doc, self.left_out.get(address, {}))
 
     failure_of = staticmethod(notion_paths.PageStoreListing.failure_of)
     refetch = staticmethod(notion_paths.PageStoreListing.refetch)
@@ -192,6 +196,8 @@ class World:
     synced: list[tuple[str, str | None, str]] = dataclasses.field(default_factory=list)
     # The presenters whose account the pass opened.
     opened: list[str] = dataclasses.field(default_factory=list)
+    # The metadata each copy was written with, by address.
+    metadata: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
 
 
 def _row(person: str, **kw: Any) -> store.PresenterRow:
@@ -406,8 +412,11 @@ def _edges(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
             turn.addresses_touched.add(uri)
         return outcome != "stop"
 
-    async def _write_native(src: Any, doc: NativeDocument, **_: Any) -> str:
+    async def _write_native(
+        src: Any, doc: NativeDocument, *, extra_metadata: dict[str, Any], **_: Any
+    ) -> str:
         w.events.append(("copy", (doc.source_uri, doc.access)))
+        w.metadata[doc.source_uri] = extra_metadata
         return "written"
 
     async def _retire(src: Any, listed: dict[str, str], gone: Any, run: Any, turn: Any) -> set[str]:
@@ -859,6 +868,41 @@ def test_a_value_error_inside_a_fetch_waits_as_a_failed_fetch(world: World) -> N
     result = _pass(world)
     assert "no_address" not in result.reasons
     assert result.waits[f"{1:032x}"][1:] == [1, "fetch_failed:ValueError"]
+
+
+def test_a_copy_records_what_its_fetch_left_out_and_the_turn_counts_it(world: World) -> None:
+    """Fails when an observed copy drops the counts of what its composition left out (a
+    synced copy left unread, a mention written without its title), which the kind's sync
+    records on its copy and sums in its turn's state: each written copy stores its own,
+    and the pass's state sums them."""
+    world.rows = {A: _row(A, single_presenter_opt_in=True)}
+    world.kind.opens = {A: [ListedItem(_page(n), EDITED) for n in (1, 2, 3)]}
+    world.kind.left_out = {
+        _page(1): {"synced_block": 1, "mention": 2},
+        _page(2): {"mention": 1},
+    }
+    result = _pass(world)
+    assert world.metadata[_uri(1)]["skipped_blocks"] == {"synced_block": 1, "mention": 2}
+    assert world.metadata[_uri(2)]["skipped_blocks"] == {"mention": 1}
+    assert "skipped_blocks" not in world.metadata[_uri(3)]
+    assert result.kind_state["skipped_blocks"] == {"synced_block": 1, "mention": 3}
+
+
+def test_the_wait_of_an_item_no_current_listing_holds_is_dropped(world: World) -> None:
+    """Fails when an item given up or waiting keeps its wait once it leaves every current
+    listing: the source's state would grow with every such item, and its `too_large`
+    count would name items nobody lists. A listed item's wait stays."""
+    world.rows = {A: _complete(A, "old-a", timedelta(minutes=5), single_presenter_opt_in=True)}
+    world.listing = [store.ListingRow(ORG, "support", SID, A, "old-a", _page(1), EDITED, EDITED)]
+    world.copies = [_copy(1)]
+    waiting = [EDITED.isoformat(), 1, "http_500"]
+    given_up = [EDITED.isoformat(), failures.GIVE_UP_PASSES, "too_large"]
+    result = sync.TurnResult()
+    result.waits = {f"{1:032x}": waiting, f"{2:032x}": given_up}
+    started = time.monotonic()
+    run = sync.Pass(budget=PassBudget(started, started + 600), left=1000)
+    asyncio.run(listing.run_pass(WIKI, run, result))
+    assert not result.full and result.waits == {f"{1:032x}": waiting}
 
 
 def test_a_presenter_who_left_is_stopped_and_their_account_sends_nothing(world: World) -> None:

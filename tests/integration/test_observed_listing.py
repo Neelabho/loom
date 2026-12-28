@@ -254,12 +254,12 @@ class _Pages:
     def private_to_one(self, item: ListedItem) -> bool | None:
         return None
 
-    async def fetch(self, presenter_conn: Any, address: str) -> NativeDocument:
+    async def fetch(self, presenter_conn: Any, address: str) -> observed.Fetched:
         n = int(address.rsplit("-", 1)[1], 16)
         self.fetched.append(n)
         if n in self.too_large:
             raise notion.TooLarge(f"page {n}: too_large")
-        return NativeDocument(
+        doc = NativeDocument(
             source_uri=address,
             item_id=str(notion_paths.page_id_of(address)),
             title=f"Page {n}",
@@ -278,6 +278,7 @@ class _Pages:
             access=None,
             counts={},
         )
+        return observed.Fetched(doc)
 
 
 @pytest.mark.usefixtures("ch_target_required")
@@ -290,7 +291,7 @@ def test_the_source_s_turns_store_each_page_once_under_its_set_and_retire_it(
     bound. At the second bob has left: the page he alone listed is written unread, and
     with no room for ada's new page nothing is retired. The third fetches that page,
     retires bob's and leaves the given-up page unfetched, its wait kept. Once nobody
-    presents, the fourth retires every copy."""
+    presents, the fourth retires every copy and drops that wait."""
     tag = uuid.uuid4().hex[:6]
     org, ns = unique_org("observed-turns"), f"wiki-{tag}"
     src = KnowledgeSource(
@@ -384,5 +385,8 @@ def test_the_source_s_turns_store_each_page_once_under_its_set_and_retire_it(
         standing[ADA] = False
         fourth = await turn(40)
         assert fourth.complete and await copies(mirror) == {}
+        with sequential_reads():
+            state = json.loads((await source_sync.mirror_state(src, mirror))["detail"])
+        assert (state["file_waits"], state["too_large"]) == ({}, 0)
 
     run(scenario)

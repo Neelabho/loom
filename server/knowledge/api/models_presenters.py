@@ -111,12 +111,12 @@ class KnowledgeSourcePresentable(BaseModel):
     )
     held_back_count: int = Field(
         default=0,
-        description="Items only you list that the source holds back unstored, because you "
-        "did not opt in to storing them (single_presenter_opt_in).",
+        description="Items no other presenter lists that the source holds back unstored, "
+        "because you did not opt in to storing them (single_presenter_opt_in).",
     )
     single_presenter_opt_in: bool = Field(
         default=False,
-        description="Whether you opted in to storing the items only you can open.",
+        description="Whether you opted in to storing the items no other presenter lists.",
     )
     single_presenter_offered: bool = Field(
         default=True,

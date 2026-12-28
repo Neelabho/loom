@@ -17,7 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from math import ceil
@@ -139,16 +139,27 @@ class FetchFailure:
     error: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class Fetched:
+    """An item read through a presenter's account: its document as the kind's sync
+    composes it, and what that composition left out of it, by type (`left_out`), which
+    the pass records on the copy and in the turn's `skipped_blocks`, as the kind's sync
+    does."""
+
+    doc: NativeDocument
+    left_out: Mapping[str, int] = field(default_factory=dict)
+
+
 class ListingAdapter[C](Protocol):
     """How observed access lists a kind under one presenter's own account `C`: every item
     it opens (`list_for`), whether it opens one now (`lookup`), whether the kind reports an
     item private to one person (`private_to_one`; None: it cannot tell), the item as the
-    kind's sync composes it (`fetch`), how a fetch's error reads (`failure_of`; None for
-    one the kind does not know, which waits as a failed fetch), whether a stored copy at
-    the listed revision is read again all the same (`refetch`, as the kind's sync judges
-    it: one read too soon after a stamp coarser than the upstream's edits), and the
-    upstream id an address names (`item_id`, the id a stored copy keeps; None for an
-    address of no item).
+    kind's sync composes it and what that left out (`fetch`), how a fetch's error reads
+    (`failure_of`; None for one the kind does not know, which waits as a failed fetch),
+    whether a stored copy at the listed revision is read again all the same (`refetch`,
+    as the kind's sync judges it: one read too soon after a stamp coarser than the
+    upstream's edits), and the upstream id an address names (`item_id`, the id a stored
+    copy keeps; None for an address of no item).
     `complete_enumeration`: a complete listing names every item the account opens, so an
     item's absence from it is evidence; otherwise only a lookup that answers False is.
     `page_size`: the items one listing request returns. `documented`: the store's
@@ -170,7 +181,7 @@ class ListingAdapter[C](Protocol):
 
     def private_to_one(self, item: ListedItem) -> bool | None: ...
 
-    async def fetch(self, presenter_conn: C, address: str) -> NativeDocument: ...
+    async def fetch(self, presenter_conn: C, address: str) -> Fetched: ...
 
     def failure_of(self, error: Exception) -> FetchFailure | None: ...
 
@@ -286,6 +297,7 @@ __all__ = [
     "OBSERVED_MIGRATION",
     "SET_ID_CHARS",
     "FetchFailure",
+    "Fetched",
     "FirstListingState",
     "Listed",
     "ListedAddress",

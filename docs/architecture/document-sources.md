@@ -4617,7 +4617,7 @@ row of them names a person while one could run.
    (`observed.admitted`). A present that the rate cannot list starts `waiting`
    (`observed_listing.join_state`), and so does any present while someone waits ahead.
 2. **Check each presenter.** A presenter is due at once until their first listing
-   completes, then a cadence after their last listing, complete or failed. Before a due
+   completes or fails, then a cadence after their last listing, complete or failed. Before a due
    presenter's listing the pass reads the person's own standing
    (`presenters.still_presents`): provisioning must not refuse them
    (`scim.refuses_subject`), and their own grants must give them viewer on the collection
@@ -4693,11 +4693,17 @@ row of them names a person while one could run.
    lives under another page's block is left out unread, and a page or database mention,
    in its blocks or its properties, reads `[a linked page]` instead of the title the
    store answers the fetching account (`kinds.notion.leave_out_mentions`), each counted
-   with the page's left-out blocks. That page may be one only the fetching presenter
-   opens, and the copy is read by every presenter of this one.
+   with the page's left-out blocks, in the copy's `skipped_blocks` and the turn's
+   (`observed.Fetched.left_out`). That page may be one only the fetching presenter
+   opens, and the copy is read by every presenter of this one. Neither goes through
+   `parts.split_parts`, which places a part by its own access list: the pass knows no
+   list for another page's part, and a mention loses only its title, so it reads as a
+   link with no title rather than as a cut part's placeholder.
 5. **Retire.** In a pass whose fetches all ran, a stored copy whose item no current
    listing holds, or holds only held back, is retired, so once nobody presents every copy
-   is retired; until then step 4 has written its list unread. A listing of nothing where
+   is retired; until then step 4 has written its list unread. Every pass drops the wait
+   of an item no current listing holds, given up or waiting, since the current listings
+   are read whole. A listing of nothing where
    the presenter's last complete listing still holds rows fails (step 3) and moves no
    current listing, so an upstream outage that empties a listing retires nothing.
 
@@ -4729,7 +4735,10 @@ add or update with a cadence above half the bound is refused 422 `BAD_CONFIG`
 (`kind_options`), as is either option on a source of any other access. One
 below the smallest cadence the source's rate meets for every presenter and waiting
 person is refused 422 `cadence_unmeetable`, naming that smallest cadence
-(`observed_listing.cadence_check`). The estimate takes each listing to send as many
+(`observed_listing.cadence_check`). An update of an observed source takes these two
+options sent alone, which only the listing pass reads; any other change of it answers
+422 `SOURCE_NOT_SERVED` until the build that serves its reads
+(`sources._observed_options_alone`). The estimate takes each listing to send as many
 requests as the most any presenting or waiting person's last complete listing sent, and
 at least what listing the stored items takes at the kind's page size, all a source no
 presenter has listed yet has to go on. Each presenter's listing may use half their

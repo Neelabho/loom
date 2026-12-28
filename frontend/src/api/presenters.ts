@@ -27,11 +27,11 @@ export interface PresentableSource {
   readable_from?: string | null;
   /** Items your last complete listing holds that the source stores. */
   readable_count?: number;
-  /** Items only you list, held back unstored because you did not opt in, or because the
-   *  source does not offer the opt-in. */
+  /** Items no other presenter lists, held back unstored because you did not opt in, or
+   *  because the source does not offer the opt-in. */
   held_back_count?: number;
   single_presenter_opt_in?: boolean;
-  /** Whether the source offers the opt-in to storing the items only you open. */
+  /** Whether the source offers the opt-in to storing the items no other presenter lists. */
   single_presenter_offered?: boolean;
 }
 

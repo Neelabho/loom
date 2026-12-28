@@ -25,7 +25,7 @@ from server.core.upstream_budget import Declared
 from server.knowledge.app import source_sync as sync
 from server.knowledge.app import source_sync_notion as pages
 from server.knowledge.domain import observed, source_links
-from server.knowledge.domain.kinds import Exposure, ExposureRoot, ListedItem, NativeDocument
+from server.knowledge.domain.kinds import Exposure, ExposureRoot, ListedItem
 from server.knowledge.domain.kinds import notion as kind
 from server.knowledge.domain.sources import KnowledgeSource, home, item_ids, json_object
 from server.knowledge.store import sources as store
@@ -246,16 +246,17 @@ def private_to_one(item: ListedItem) -> bool | None:
     return None
 
 
-async def fetch(presenter_conn: Credential, address: str) -> NativeDocument:
+async def fetch(presenter_conn: Credential, address: str) -> observed.Fetched:
     """The page at `address`, read through a person's own account and composed as the
-    sync composes its copy (`kinds.notion.page_document`), unwritten, with nothing it
-    shows of other pages (`source_sync_notion.read_blocks` without `other_pages`): the
-    copy is stored for every presenter of the page, and another page may be one only
-    this person opens. Every synced copy on it is left out unread, as one whose original
-    cannot be read, and every page and database mention in its blocks and properties
-    reads with no title (`kinds.notion.leave_out_mentions`). ValueError for an address
-    of no page, before any request. A page `lookup` answers False for raises
-    `notion.NotFound`, and one the sync writes no copy of
+    sync composes its copy (`kinds.notion.page_document`), unwritten, with the blocks it
+    left out by type, as the sync counts them for its copy. Nothing it shows of other
+    pages is read (`source_sync_notion.read_blocks` without `other_pages`): the copy is
+    stored for every presenter of the page, and another page may be one only this person
+    opens. Every synced copy on it is left out unread, as one whose original cannot be
+    read, and every page and database mention in its blocks and properties reads with no
+    title (`kinds.notion.leave_out_mentions`), each counted as a `mention` left out.
+    ValueError for an address of no page, before any request. A page `lookup` answers
+    False for raises `notion.NotFound`, and one the sync writes no copy of
     (`source_sync_notion.unwritten`) `notion.TooLarge` past the size bound, else
     `NoText`; the client's other errors raise as they are."""
     page_id = page_id_of(address)
@@ -264,7 +265,7 @@ async def fetch(presenter_conn: Credential, address: str) -> NativeDocument:
     page = await _open_page(presenter_conn, page_id)
     if page is None:
         raise notion.NotFound(f"page {page_id}: not open", status=404)
-    kind.leave_out_mentions(page.get("properties"))  # its title and leading lines
+    mentions = kind.leave_out_mentions(page.get("properties"))  # its title and leading lines
     item = pages.page_item(page)
     read = await pages.read_blocks(presenter_conn, page_id, other_pages=False)
     uri = sync.source_uri_of(item)
@@ -272,7 +273,10 @@ async def fetch(presenter_conn: Credential, address: str) -> NativeDocument:
     if reason := pages.unwritten(doc):
         error = notion.TooLarge if reason == "too_large" else NoText
         raise error(f"page {page_id}: {reason}")
-    return doc
+    left_out = dict(read.skipped)
+    if mentions:
+        left_out[pages.MENTION_SKIPPED] = left_out.get(pages.MENTION_SKIPPED, 0) + mentions
+    return observed.Fetched(doc, left_out)
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,7 +301,7 @@ class PageStoreListing:
     def private_to_one(self, item: ListedItem) -> bool | None:
         return private_to_one(item)
 
-    async def fetch(self, presenter_conn: CheckedAccess, address: str) -> NativeDocument:
+    async def fetch(self, presenter_conn: CheckedAccess, address: str) -> observed.Fetched:
         return await fetch(presenter_conn, address)
 
     @staticmethod

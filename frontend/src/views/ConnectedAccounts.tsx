@@ -295,8 +295,8 @@ function presenterProgress(row: PresentableSource): string {
     if (held > 0)
       parts.push(
         row.single_presenter_offered === false
-          ? `${held} held back: only you can open them, and this source stores none of those`
-          : `${held} held back: only you can open them, and you did not opt in to storing them`,
+          ? `${held} held back: no other presenter lists them, and this source stores none of those`
+          : `${held} held back: no other presenter lists them, and you did not opt in to storing them`,
       );
     return parts.join(" · ");
   }
