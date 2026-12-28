@@ -31,6 +31,7 @@ import { toast, toastError } from "../../components/Toast";
 import { confirmAction } from "../../components/ConfirmDialog";
 import { PageContainer } from "../../layout/PageContainer";
 import { Alert, PageHeader, SectionHeading } from "../../components/ui";
+import { CapacityClassPanel } from "./CapacityClassPanel";
 
 const SOURCE_LABEL: Record<SettingRow["source"], string> = {
   override: "Override",
@@ -176,6 +177,7 @@ export function DeploymentSettings() {
 
       {clickhouse && <ClickHouseLine clickhouse={clickhouse} />}
       {readiness && <MirrorReadinessLine readiness={readiness} />}
+      <CapacityClassPanel />
 
       <ListToolbar
         label="Filter settings"

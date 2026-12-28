@@ -3094,9 +3094,9 @@ whose op or setting the build lacks is withheld as "not built":
 - `scoped`: each scoped class at ten times its largest expected scope, set through
   `knowledge.vector_search_set` to the method the threshold report recommends for it,
   beside the load mix, against its p95 and CPU bars; and the statements of `memory.set`
-  against the conflict read's 0.2 s of CPU, an upper bound since it counts all of the
-  write's statements.
-- `ivf-vs-scan`: at `100m` only, withheld at `10m`. The clusters of the largest
+  against the conflict read's 0.2 s of CPU at p95 over the writes, an upper bound since it
+  counts all of the write's statements.
+- `ivf-vs-scan`: at `100m` only; a `10m` run leaves it out. The clusters of the largest
   documents scope at the chosen probes against its codes scan at the chosen multiplier,
   each by the store's copy read at the server's settings (`vector_copy.candidates_sql`)
   over the copy as served and over a scratch copy ordered without the tenant prefix:
