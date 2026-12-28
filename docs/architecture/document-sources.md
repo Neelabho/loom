@@ -7702,7 +7702,7 @@ statements and census keys against these, and its tests pin each one:
   never overlaps a turn of the other build. A build whose pass applies nothing moves its
   cursor past the copies reported gone or moved, which come back in the next rotation.
   It hands the setting's count whatever `take` holds and keeps `take`, since it merges
-  its write over the stored entry (rule 1023 of [rolling upgrades](rolling-upgrades.md)).
+  its write over the stored entry (rule 1024 of [rolling upgrades](rolling-upgrades.md)).
 - **A paused source waits for N everywhere.** `knowledge.source.update` stores a native
   source's pause only once every live process runs `365_source_pause_gate.sql`
   (`SOURCE_PAUSE_MIGRATION`, rule 708 of [rolling upgrades](rolling-upgrades.md)): an
