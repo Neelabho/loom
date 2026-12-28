@@ -25455,21 +25455,25 @@ land. ClickHouse-only reads and writes those tables in ClickHouse as before.
 
 1024. **A complete revalidation pass retires the copies it confirmed gone or moved** (no
       migration): once the revalidator has gone through every copy it was handed, N's
-      pass retires each copy reported gone and the address each moved copy left, writing
-      no address alias, and keeps in the `revalidate` entry of the source's sync state
-      `take`, the most copies the next pass hands, and the pass's `last.retired`,
-      `last.relocated` and `last.held` ([revalidation](document-sources.md#revalidation)).
-      N-1 is rule 516's N, whose pass applies nothing. While both builds serve:
+      pass gives each moved copy's new address its `moved` aliases
+      (`item_links_write.record_move`), then retires each copy reported gone and the
+      address each moved copy left, and keeps in the `revalidate` entry of the source's
+      sync state `take`, the most copies the next pass hands, and the pass's
+      `last.retired`, `last.relocated` and `last.held`
+      ([revalidation](document-sources.md#revalidation)). N-1 is rule 516's N, whose pass
+      applies nothing. While both builds serve:
       - N-1's pass moves its cursor past the copies reported gone or moved, so they come
         back in the next rotation, when N's pass applies them.
+      - Before the link writers' gate (`links_open`), `record_move` writes nothing, as
+        for a sync's own move check, and N's pass retires the old address all the same.
       - N-1 hands the setting's count whatever `take` holds, and writes the entry over
         the one it read, so `take` stays. Its `last` holds no `retired`, `relocated` or
         `held`, which N's status block reads as 0.
       - A pass of either build and a turn of the other never overlap: both take the
         source's turn lease.
 
-      A rollback leaves `take` unread and the retirements as they are, each with the
-      removal record and audit row of any sync retirement.
+      A rollback leaves `take` unread, the `moved` aliases live, and the retirements as
+      they are, each with the removal record and audit row of any sync retirement.
       `tests/unit/test_revalidation_pass.py` and `tests/unit/test_revalidation_rotation.py`
       check N's side; the mixed-version gate does not check this rule.
 

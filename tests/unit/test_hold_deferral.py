@@ -4,7 +4,7 @@ address and cause, which the release leg runs once nothing holds the document.
 Row 1: a sync's retirement of what the store reports gone. Row 2: the address a written
 document moved away from. Row 4: the retirement queue's copies by reason, and a worker
 commit's reported ones. Row 7: the privacy purge. (Row 3, a removed source's documents,
-is in tests/unit/test_source_sync_holds.py, and row 10, a revalidation pass's retirement
+is in tests/unit/test_source_sync_holds.py, and row 11, a revalidation pass's retirement
 of a copy its upstream answered gone, in tests/unit/test_revalidation_pass.py.)
 """
 

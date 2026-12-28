@@ -13,11 +13,11 @@ revalidator selects among those last checked or written at least
 in an upstream budget scope of its own on the turn's budget: a budget store outage during
 the pass ends the pass and leaves the turn's status as it was. The revalidator writes a
 changed child record as a new version through its kind's write path. Once it has gone
-through every copy, the pass retires each one it reported gone and the address each one
-it reported moved left (`_apply`), and writes no address alias for a move, as the sync's
-own move check writes none. A pass it stopped early applies neither: its report
-may follow a failure it misread, so the cursor stays before the first copy it reported,
-and the next pass reads that copy again. A stopped pass hands fewer copies next time
+through every copy, the pass retires each one it reported gone and, once the new address
+of each one it reported moved holds its `moved` aliases, the address that one left
+(`_apply`). A pass it stopped early applies neither: its report may follow a failure it
+misread, so the cursor stays before the first copy it reported, and the next pass reads
+that copy again. A stopped pass hands fewer copies next time
 (`domain.revalidation.next_take`), so a later one completes.
 
 Where the rotation stands is kept in the source's sync state under `revalidate`
@@ -39,7 +39,7 @@ from server.clients import upstream_draw
 from server.core.ch import query_step_tag
 from server.core.datetimes import as_aware_utc
 from server.core.datetimes import utc_now as _now
-from server.knowledge.app import source_draw, source_sync
+from server.knowledge.app import item_links_write, source_draw, source_sync
 from server.knowledge.app.source_sync import Pass, TurnResult
 from server.knowledge.domain.revalidation import (
     PAGE,
@@ -224,10 +224,9 @@ async def run_phase(
         # which only a complete pass applies.
         reached, done = _processed(picked, result), _checked_prefix(picked, result)
     else:
-        # It got through all of them; done with all unless the turn's bounds stopped
-        # `_apply` before a retirement.
+        # It got through all of them; done with all unless `_apply` stopped before one.
         reached, done = len(picked), applied.done
-    stopped = result.stopped or ("retiring" if done < len(picked) else "")
+    stopped = result.stopped or applied.stopped
     if stopped:  # the first copy not done with is handed first next time
         r = advance(r, picked[done - 1].source_uri if done else r.after, ended=False, now=now)
     else:
@@ -341,14 +340,16 @@ def _checked_prefix(picked: Sequence[RevalidationCopy], result: RevalidateResult
 
 @dataclass(slots=True)
 class _Applied:
-    """What `_apply` did: how many of the picked copies, from the first, it is done with;
-    the gone copies it retired; the moved ones whose old address it retired; and the
-    copies of either kind whose retirement it deferred until the legal holds allow it, a
-    hold covering each or the holds unread, not one whose retirement already waits on a
-    hold. None counts a copy no longer the source's. The counts are filled when a
-    retirement fails too, from what the pages before it did."""
+    """What `_apply` did: how many of the picked copies, from the first, it is done with,
+    and what stopped it before the last: the turn's bounds (`retiring`) or a move's alias
+    write that failed (`aliasing`); the gone copies it retired; the moved ones whose old
+    address it retired; and the copies of either kind whose retirement it deferred until
+    the legal holds allow it, a hold covering each or the holds unread, not one whose
+    retirement already waits on a hold. None counts a copy no longer the source's. The
+    counts are filled when a retirement fails too, from what the pages before it did."""
 
     done: int = 0
+    stopped: Literal["", "retiring", "aliasing"] = ""
     retired: int = 0
     relocated: int = 0
     held: int = 0
@@ -365,17 +366,19 @@ async def _apply(
     """Apply what a revalidator that went through every copy of `picked` reported, in
     their order, filling `into`: retire each copy it named gone, and the address each copy
     it named moved left, the copy already written at its new address
-    (`source_sync.retire_confirmed`, which a legal hold, or holds it cannot read, defers).
-    A move writes no address alias. The source is read again before the first retirement,
-    as before any write, so one removed during the re-reads retires nothing (SourceGone).
-    Stops before a copy once the turn's bounds are reached; a copy with neither report
-    needs nothing."""
+    (`source_sync.retire_confirmed`, which a legal hold, or holds it cannot read, defers),
+    once that address holds its `moved` aliases (`_record_moves`). The source is read
+    again before the first write, as before any write, so one removed during the re-reads
+    retires nothing (SourceGone). Stops before a copy once the turn's bounds are reached,
+    and before a move whose alias write fails; a copy with neither report needs nothing."""
+    into.done = len(picked)
     reports = _reports(picked, result)
     if not reports:
-        into.done = len(picked)
         return
     await source_sync.require_current(src)
-    places = list(reports)
+    places = await _record_moves(src, picked, reports, result, run, into)
+    if not places:
+        return
     got = source_sync.Retired()
     try:
         await source_sync.retire_confirmed(
@@ -390,7 +393,42 @@ async def _apply(
         kinds = [kind for i, kind in reports.items() if picked[i].source_uri in got.retired]
         into.retired, into.relocated = kinds.count("gone"), kinds.count("moved")
         into.held = len(got.deferred)
-    into.done = places[got.done] if got.done < len(places) else len(picked)
+    if got.done < len(places):
+        into.done, into.stopped = places[got.done], "retiring"
+
+
+async def _record_moves(
+    src: KnowledgeSource,
+    picked: Sequence[RevalidationCopy],
+    reports: Mapping[int, _Report],
+    result: RevalidateResult,
+    run: Pass,
+    into: _Applied,
+) -> list[int]:
+    """Give the new address of each copy `reports` names moved, in order, `moved` aliases
+    from the address the copy left and from every address that one had moved from
+    (`item_links_write.record_move`), as the sync's own move check does: retiring the old
+    address retracts every alias its copy owns, so a link naming an earlier address reaches
+    the copy only through these. Answers the places of `reports` to retire: all of them,
+    or those before the first move that the turn's bounds or a failed alias write stop
+    at, which `into` records as the copy `_apply` is done before, so the next pass starts
+    on it."""
+    new_uri = {m.file_id: m.new_uri for m in result.moved}
+    places = list(reports)
+    for n, i in enumerate(places):
+        if reports[i] != "moved":
+            continue
+        if run.cut_by():
+            into.done, into.stopped = i, "retiring"
+            return places[:n]
+        copy = picked[i]
+        try:
+            await item_links_write.record_move(src, copy.source_uri, new_uri[copy.file_id])
+        except Exception as e:  # noqa: BLE001 — the copies before the move still apply
+            log.warning("knowledge_revalidation: %s: aliases: %s", src.source_id, type(e).__name__)
+            into.done, into.stopped = i, "aliasing"
+            return places[:n]
+    return places
 
 
 def _counts(result: RevalidateResult, applied: _Applied) -> dict[str, int]:

@@ -146,7 +146,8 @@ def test_advance_moves_the_cursor_and_an_ended_rotation_becomes_the_previous_one
         (10, "", 10, 10, TAKE_MIN),  # doubled to the least at the least
         (1000, "deadline", 120, 120, 120),  # cut: what it reached
         (1000, "deadline", 3, 3, TAKE_MIN),  # cut early: the least
-        (1000, "deadline", 0, 0, TAKE_MIN),  # cut before the first copy: the least
+        (1000, "deadline", 0, 0, TAKE_MIN),  # cut before the first copy: at most the least
+        (5, "deadline", 0, 0, 5),  # a take below the least stays
         (1000, "rate_limited", 120, 40, 120),  # a stop of either kind: what it reached
         (120, "rate_limited", 30, 30, TAKE_MIN),
         (1000, "rate_limited", 0, 0, TAKE_MIN),
@@ -163,6 +164,10 @@ def test_advance_moves_the_cursor_and_an_ended_rotation_becomes_the_previous_one
         (1000, "retiring", 120, 80, 80),
         (1000, "retiring", 120, 10, TAKE_MIN),
         (1000, "retiring", 10, 0, 5),
+        # A move's alias write failed: it says nothing of how many copies fit.
+        (120, "aliasing", 120, 30, 120),
+        (120, "aliasing", 120, 0, 120),
+        (1000, "aliasing", 1000, 0, 0),
     ],
 )
 def test_the_next_take_shrinks_after_a_stop_and_grows_back_after_a_complete_pass(

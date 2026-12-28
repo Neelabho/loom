@@ -3,8 +3,8 @@ run over a fake page reader and a revalidator held for a test kind. The revalida
 writes through a local stub with the native write's call shape `(src, turn, doc)`, its
 answers (`written`, `refused:taken_or_excluded`) and the refusals it lets through
 (`ChecksRequiredError`, `ValidationError`), mapped as the sync maps them per item. The
-retirements a pass applies are recorded, not run (`tests/unit/test_revalidation_pass.py`
-covers them).
+retirements a pass applies and the aliases of its moves are recorded, not run
+(`tests/unit/test_revalidation_pass.py` covers them).
 
 A defect these fail on: a pass that hands young or unselected copies, or copies out of the
 previous rotation's order; a cursor that skips a copy the revalidator never reached, or
@@ -30,7 +30,7 @@ from server.code.app.index.pass_budget import PassBudget
 from server.core import upstream_budget
 from server.core.errors import ChecksRequiredError, ValidationError
 from server.core.upstream_budget import Declared
-from server.knowledge.app import revalidation, source_draw, source_sync
+from server.knowledge.app import item_links_write, revalidation, source_draw, source_sync
 from server.knowledge.app.revalidation import (
     Moved,
     RevalidateResult,
@@ -209,6 +209,7 @@ class _World:
     retired: list[str]
     clock: list[datetime]
     revalidators: dict[str, revalidation.Revalidator] = field(default_factory=dict)
+    moves: list[tuple[str, str]] = field(default_factory=list)  # (old, new) of each alias write
 
     def at(self, when: datetime) -> None:
         self.clock[0] = when
@@ -246,6 +247,10 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _World:
     async def current(src: KnowledgeSource) -> KnowledgeSource:
         return src
 
+    async def record_move(src: KnowledgeSource, old_uri: str, new_uri: str) -> None:
+        w.moves.append((old_uri, new_uri))
+
+    monkeypatch.setattr(item_links_write, "record_move", record_move)
     monkeypatch.setattr(source_sync, "retire_confirmed", retire_confirmed)
     monkeypatch.setattr(source_sync, "require_current", current)
     return w

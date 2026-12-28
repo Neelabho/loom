@@ -879,9 +879,15 @@ source runs none.
   refusal past the scope's wait or a budget store that cannot answer ends the call
   `rate_limited`, and the turn's bounds end it `deadline`.
 - **What a complete pass applies.** Once the revalidator has gone through every copy it
-  was handed, the pass retires, in address order, each copy it reported `gone` and the
-  address each copy it reported `moved` left, the copy already written at its new address.
-  Each retirement is decided by `lookup`, as a sync's own move check decides the
+  was handed, the pass applies its reports in address order. First, for each copy it
+  reported `moved`, already written at its new address, the new address takes a `moved`
+  alias of the old address and of each address the old one had moved from
+  (`item_links_write.record_move`), as a sync's own move check gives it
+  ([items and links](#items-and-links)). Retiring the old address retracts every alias
+  its copy owns, so a link that names an earlier address reaches the item only through
+  these. Before every replica runs the link writers, no alias is written. Then the pass
+  retires each copy it reported `gone` and the address each moved copy left. Each
+  retirement is decided by `lookup`, as a sync's own move check decides the
   retirement of the address an item left: a copy that is no longer the source's is left
   alone, and a copy a legal hold covers, or every copy while the holds cannot be read,
   gets a deferred `store_retired` record instead, which the release leg retires once the
@@ -892,38 +898,45 @@ source runs none.
   so that copy gets a new one. Only the records of the held addresses are read to tell.
   The held copies are deferred and the others retired a page at a time, the turn's bounds
   asked before each page and each retirement. The source is read again before the first
-  retirement, so one removed during the re-reads retires nothing. A copy is retired only
-  by that per-item answer, never for being absent from a listing. A confirmed move writes
-  no address alias, as a sync's own move check writes none.
+  alias or retirement, so one removed during the re-reads retires nothing. A copy is
+  retired only by that per-item answer, never for being absent from a listing.
 - **What a partial pass keeps.** A pass the revalidator ended early applies no `gone` and
   no `moved`, not even for the copies before the stop: a stop often follows an auth or
   rate failure the revalidator may have misread. Its cursor moves only over the copies it
   got through that it reported neither, so the first copy it reported or did not reach is
   handed first next time, and a later complete pass applies it. A pass the turn's bounds
   stop before a page read still hands over the copies it picked, and the revalidator ends
-  it as above; one that picked none moves the cursor over every page it read. A pass whose
-  retirements the turn's bounds stop keeps its cursor before the first copy it did not
-  retire. Each is recorded `partial`.
+  it as above; one that picked none moves the cursor over every page it read. A complete
+  pass whose alias writes or retirements the turn's bounds stop keeps its cursor before
+  the first copy it did not apply. So does one whose alias write for a move fails: it
+  logs the source's id and the error's type, retires only the copies before that move,
+  and the next pass starts on it. Each is recorded `partial`.
 - **Fewer copies after a stop.** The pass hands at most the rotation's `take`, the
-  setting's count when it holds none. A pass that stopped, on the turn's bounds or on
-  the upstream's rate or budget, sets `take` to the copies it got through, 50 at the
-  least; a pass whose retirements the turn's bounds stop sets it to the copies before
-  the first one it did not retire, 50 at the least. Each complete pass doubles it, 50 at
-  the least, until it reaches the setting's count again. A pass stopped the same way
-  every turn would otherwise never complete, and so never retire a copy. A pass that
-  stopped behind a copy it reported first, with none of its copies done, sets `take`
-  below 50 too, since the next pass starts on that copy and must leave room to apply the
-  report. After the upstream's rate or budget it sets exactly the copies it got through:
-  a retirement draws no budget, so a pass that reads no more than this one did completes
-  and applies the report even when the budget lets a pass read fewer than 50 copies.
-  After the turn's bounds it sets half of them, and a pass whose retirements those
-  bounds stop with none of its copies done sets half of every copy it read: a retirement
-  spends the turn's time too, so a pass that reads all the time allows has none left to
-  apply the report, and each such pass halves `take` until one leaves time for it.
-- **Failures.** A failure that is not one copy's, such as a store failure, is logged with
-  the source's id and the error's type, counted as `error` with what the pass did before
-  it, retirements on earlier pages included, and leaves the rotation as stored; the
-  turn's status stands, and the next turn tries again.
+  setting's count when it holds none, and sets the next one by what ended it
+  (`domain.revalidation.next_take`): a pass stopped the same way every turn would never
+  complete, and so never retire a copy. A pass done with none of its copies stopped on
+  the first, a copy it reported, and the next pass starts on that copy, so it must leave
+  room to apply the report. A retirement draws no budget but spends the turn's time: after
+  a budget stop the next pass hands what this one got through, after a time stop half.
+
+  | What ended the pass                                       | The next `take`                                             |
+  | --------------------------------------------------------- | ----------------------------------------------------------- |
+  | Nothing: it completed                                     | Twice `take`, 50 at the least                               |
+  | A move's alias write that failed                          | `take`                                                      |
+  | Any stop before the revalidator's first copy              | `take`, 50 at the most                                      |
+  | The rate or the budget, done with none of its copies      | The copies the revalidator got through                      |
+  | The turn's bounds, done with none of its copies           | Half the copies the revalidator got through, 1 at the least |
+  | The turn's bounds on the alias writes or retirements      | The copies before the first not applied, 50 at the least    |
+  | The turn's bounds, the rate or the budget on the re-reads | The copies the revalidator got through, 50 at the least     |
+
+  The first row that matches applies. A `take` that reaches the setting's count is
+  stored as none, so a raised setting applies at once.
+
+- **Failures.** A failure that is not one copy's, such as a store failure other than a
+  move's failed alias write, is logged with the source's id and the error's type,
+  counted as `error` with what the pass did before it, retirements on earlier pages
+  included, and leaves the rotation as stored; the turn's status stands, and the next
+  turn tries again.
 - **State.** The rotation is kept in the source's sync state under `revalidate`: `after`,
   `rotation_started_at`, `marks`, the previous rotation's start, end and marks, `take`,
   and `last`, the last pass's outcome (`complete`, `partial` or `error`) with its counts:
@@ -8248,7 +8261,9 @@ Each implementing pull request lists its own; these pin the model:
   reached when the rate or the budget stopped it behind its first copy and to half of it
   when the turn's bounds did, and doubles back after a complete pass.
 - Unit: `tests/unit/test_revalidation_pass.py`: a complete pass retires a gone copy and
-  a moved copy's old address, and a move to the copy's own address retires nothing; a
+  a moved copy's old address once the move's aliases are written, and a move to the
+  copy's own address retires nothing; an alias write that fails, or the turn's bounds
+  before one, retire nothing from that move on and keep the cursor before it; a
   partial pass, stopped on the rate or the budget, applies nothing and keeps its cursor
   before the first copy it reported, and the next pass applies both; a budget that stops
   each pass on a reported copy still has it retired within three passes, and so does a
@@ -8270,7 +8285,7 @@ Each implementing pull request lists its own; these pin the model:
   near its own range with 200,000 more of the source's copies after it; a whole sync turn
   writes a changed record as a new version and retires nothing, and one whose complete
   pass has a copy reported gone and one reported moved retires the gone copy and the moved
-  copy's old address and keeps the rest.
+  copy's old address, gives the new address its `moved` alias, and keeps the rest.
 
 ## Related
 

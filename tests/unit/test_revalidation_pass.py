@@ -1,24 +1,25 @@
 """What a revalidation pass applies (`server/knowledge/app/revalidation.py`): at most the
 setting's count of copies checked longer ago than the age, oldest first, within the
-upstream budget; a copy the upstream answered gone retired and the address a moved copy
-left retired, by a pass that went through every copy alone; the cursor of a partial pass
-kept before the first copy it reported; fewer copies after a stopped pass, so that a pass
-the budget or the turn's time stops on a reported copy every turn still completes; a legal
-hold, or holds that cannot be read, deferring the retirement; and the status a source shows
-of it.
+upstream budget; a copy the upstream answered gone retired, and the address a moved copy
+left retired once its new address holds the move's aliases, by a pass that went through
+every copy alone; the cursor of a partial pass kept before the first copy it reported;
+fewer copies after a stopped pass, so that a pass the budget or the turn's time stops on a
+reported copy every turn still completes; a legal hold, or holds that cannot be read,
+deferring the retirement; and the status a source shows of it.
 
 Run over the fake page reader and test-kind revalidator of
 `tests/unit/test_revalidation_core.py`, with `source_sync.retire_confirmed` recording the
 addresses it is asked to retire, except where a case runs the real one over a recording
-delete.
+delete, and `item_links_write.record_move` recording each move's alias write.
 
 A defect these fail on: a pass that hands more than the setting allows or a copy checked
 within the age; a removal or move applied from a pass the revalidator or the budget
-stopped, or not applied by a complete one; a cursor moved past a reported copy a pass did
-not apply; a take that does not shrink after a stop or grow back after a complete pass,
-so a reported copy holds the rotation for good; a held copy deleted, or deferred again by
-each rotation; a retirement after the source was removed; a status block that counts what
-the pass did not retire, or drops what a pass that then failed retired."""
+stopped, or not applied by a complete one; a moved copy's old address retired before its
+aliases are written, or after their write failed; a cursor moved past a reported copy a
+pass did not apply; a take that does not shrink after a stop or grow back after a complete
+pass, so a reported copy holds the rotation for good; a held copy deleted, or deferred
+again by each rotation; a retirement after the source was removed; a status block that
+counts what the pass did not retire, or drops what a pass that then failed retired."""
 
 from __future__ import annotations
 
@@ -30,7 +31,7 @@ from typing import Any
 import pytest
 
 from server.knowledge.api.models_sources import KnowledgeSourceSync
-from server.knowledge.app import revalidation, source_sync
+from server.knowledge.app import item_links_write, revalidation, source_sync
 from server.knowledge.app.revalidation import Moved
 from server.knowledge.domain import sources as domain
 from server.knowledge.domain.removals import Decided
@@ -103,6 +104,7 @@ async def test_a_complete_pass_retires_a_gone_copy_and_the_address_a_moved_one_l
     _registered(world, outcomes={"item-1": "gone", "item-3": Moved("item-3", renamed)})
     turn, state = await _phase()
     assert world.retired == [_uri(1), _uri(3)] and turn.removed == 2
+    assert world.moves == [(_uri(3), renamed)]
     entry = _entry(state)
     assert entry["last"] == {
         "pass": "complete",
@@ -149,7 +151,7 @@ async def test_a_move_to_the_copys_own_address_and_an_unknown_id_retire_nothing(
 
     world.revalidators[KIND] = Reports()
     _, state = await _phase()
-    assert world.retired == []
+    assert world.retired == [] and world.moves == []
     assert _entry(state)["last"]["pass"] == "complete"
 
 
@@ -171,7 +173,7 @@ async def test_a_partial_pass_applies_nothing_and_its_cursor_waits_before_the_fi
     assert entry["last"]["pass"] == "partial"
     assert (entry["last"]["gone"], entry["last"]["moved"]) == (1, 1)
     assert (entry["last"]["retired"], entry["last"]["relocated"]) == (0, 0)
-    assert world.retired == [] and turn.removed == 0
+    assert world.retired == [] and world.moves == [] and turn.removed == 0
     assert entry["after"] == _uri(2)  # before the copy reported gone
     assert entry["take"] == TAKE_MIN  # a stop of either kind: what it reached, at the least
     # The next pass reads them again first, completes and applies both.
@@ -180,7 +182,82 @@ async def test_a_partial_pass_applies_nothing_and_its_cursor_waits_before_the_fi
     _, state = await _phase(state)
     assert _handed(rv)[0] == _uri(3)
     assert world.retired == [_uri(3), _uri(5)]
+    assert world.moves == [(_uri(5), "https://docs.example.com/p/r5")]
     assert _entry(state)["last"]["pass"] == "complete"
+
+
+async def test_a_move_writes_its_aliases_before_its_old_address_is_retired(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the address a moved copy left is retired first: its retirement retracts
+    the aliases that copy owns, which the alias write carries to the new address."""
+    _copies(world, 3)
+    renamed = "https://docs.example.com/p/renamed"
+    _registered(world, outcomes={"item-0": "gone", "item-1": Moved("item-1", renamed)})
+    retired_by_then: list[list[str]] = []
+
+    async def record_move(src: Any, old_uri: str, new_uri: str) -> None:
+        retired_by_then.append(list(world.retired))
+        world.moves.append((old_uri, new_uri))
+
+    monkeypatch.setattr(item_links_write, "record_move", record_move)
+    await _phase()
+    assert world.moves == [(_uri(1), renamed)] and retired_by_then == [[]]
+    assert world.retired == [_uri(0), _uri(1)]
+
+
+async def test_a_failed_alias_write_holds_the_cursor_before_its_move(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Copy 1 is gone, copy 3 moved and copy 4 gone, and the alias write of the move
+    fails. Fails when the pass retires the address copy 3 left, which would leave a link
+    to it unresolved, moves its cursor past copy 3, or shrinks the take, though a failed
+    write says nothing of how many copies fit."""
+    _copies(world, 6)
+    renamed = "https://docs.example.com/p/renamed"
+    outcomes = {"item-1": "gone", "item-3": Moved("item-3", renamed), "item-4": "gone"}
+    rv = _registered(world, outcomes=outcomes)
+    down = [True]
+
+    async def record_move(src: Any, old_uri: str, new_uri: str) -> None:
+        if down[0]:
+            raise ConnectionError("store down")
+        world.moves.append((old_uri, new_uri))
+
+    monkeypatch.setattr(item_links_write, "record_move", record_move)
+    turn, state = await _phase()
+    entry = _entry(state)
+    assert world.retired == [_uri(1)] and turn.removed == 1
+    assert (entry["after"], entry["last"]["pass"], entry["take"]) == (_uri(2), "partial", 0)
+    assert (entry["last"]["retired"], entry["last"]["relocated"]) == (1, 0)
+    # The next pass starts on the move and applies it once its aliases are written.
+    down[0] = False
+    world.at(NOW + timedelta(minutes=15))
+    _, state = await _phase(state)
+    assert _handed(rv)[0] == _uri(3) and world.moves == [(_uri(3), renamed)]
+    assert world.retired == [_uri(1), _uri(3), _uri(4)]
+    assert _entry(state)["last"]["pass"] == "complete"
+
+
+async def test_the_turns_bounds_stop_the_alias_writes_before_the_next_move(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first move's alias write spends the turn's document bound: the second move's
+    aliases are not written, nothing is retired, and the cursor stays before the first."""
+    _copies(world, 5)
+    moved = {f"item-{i}": Moved(f"item-{i}", f"https://docs.example.com/p/r{i}") for i in (1, 3)}
+    _registered(world, outcomes=moved)
+    run = _pass()
+
+    async def record_move(src: Any, old_uri: str, new_uri: str) -> None:
+        world.moves.append((old_uri, new_uri))
+        run.left = 0
+
+    monkeypatch.setattr(item_links_write, "record_move", record_move)
+    _, state = await _phase(run=run)
+    entry = _entry(state)
+    assert world.moves == [(_uri(1), "https://docs.example.com/p/r1")] and world.retired == []
+    assert (entry["after"], entry["last"]["pass"], entry["take"]) == (_uri(0), "partial", 50)
 
 
 async def test_a_budget_that_stops_each_pass_on_a_reported_copy_still_retires_it(
