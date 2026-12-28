@@ -3358,9 +3358,9 @@ def test_a_kind_option_is_typed_as_loom_call_types_the_field(
         (
             "later_option=1",
             "later_option: not a kind option; known: archived, audience_attested, author_tags, "
-            "board_rules, include_comments, private_channels, private_repositories_attested, "
-            "private_teams, private_teams_attested, rolling_days, rolling_rederive, "
-            "terms_attestation, unshare_bound_s",
+            "board_rules, include_comments, issue_event_fields, private_channels, "
+            "private_repositories_attested, private_teams, private_teams_attested, "
+            "rolling_days, rolling_rederive, terms_attestation, unshare_bound_s",
         ),
         ("rolling_rederive=no", "rolling_rederive: expected true or false, got 'no'"),
         ("rolling_days=ten", "rolling_days: expected a whole number, got 'ten'"),
@@ -3454,9 +3454,9 @@ def test_update_sends_a_terms_attestation_and_its_withdrawal(calls: list[Any]) -
     limit lowers it in the same call."""
     update = ["update", "--namespace", "docs", "--name", "decks"]
     reference = "Written permission, file ACME-12"
-    assert _run([*update, "--terms-attestation", reference]) == 0
+    assert run_source([*update, "--terms-attestation", reference]) == 0
     assert calls[-1][1]["kind_options"] == {"terms_attestation": {"reference": reference}}
-    assert _run([*update, "--terms-attestation", "", "--rolling-days", "30"]) == 0
+    assert run_source([*update, "--terms-attestation", "", "--rolling-days", "30"]) == 0
     assert calls[-1][1]["kind_options"] == {
         "rolling_days": 30,
         "terms_attestation": {"reference": ""},

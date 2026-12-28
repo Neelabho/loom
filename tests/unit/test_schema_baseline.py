@@ -625,7 +625,7 @@ def test_the_journal_files() -> None:
         "502_org_move_readers.sql",
         "503_person_listing_gate.sql",
         "504_decision_mining_compare_keys.sql",
-        "454_terms_attestation_gate.sql",
+        "505_terms_attestation_gate.sql",
     ]
 
 

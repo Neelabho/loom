@@ -1742,7 +1742,7 @@ the removal's lease while the row was active. A removal that fails after it queu
 entry leaves the row active, and the leg, under the same lease, ends that entry
 `cancelled` with no copy walked and no receipt. The removal's entry and the refused token's
 clock wait for every live process to run the build that reads a source as rolling by its
-window and finishes such an entry ([rolling upgrades](rolling-upgrades.md), rule 886);
+window and finishes such an entry ([rolling upgrades](rolling-upgrades.md), rule 1022);
 until then a removal retires the source as before, the rolling sweep removes its copies at
 their expiry age, and a refused token's turn ends `credential_invalid` with no clock.
 

@@ -251,7 +251,7 @@ ISSUE_EVENTS_MIGRATION = 479
 # build's card keeps the 30-day limit over an attested source, its purge leg ends a shared
 # source's entry `not_rolling` and skips a removal's, and it shows a running clock as a
 # chat source's deletion date.
-TERMS_ATTESTATION_MIGRATION = 454
+TERMS_ATTESTATION_MIGRATION = 505
 # A follow item's patterns: a channel name's characters, `*` and `?`, and no class.
 MAX_FOLLOW_GLOBS = 20  # not a setting: the add and update ops' wire contract
 MAX_GLOB_CHARS = 100  # not a setting: the add and update ops' wire contract

@@ -5945,7 +5945,7 @@ admin, or for an org admin's token scoped to namespaces) that also administers t
 namespace; over MCP the call is refused with `OP_NOT_ON_MCP`; an `add` that sends it is
 refused with `BAD_CONFIG` (record it once the source is added); and a source of another
 kind refuses the key as unknown. During a rolling upgrade the call answers 503
-`OVERLOADED` until every Loom process keeps the option (rule 886).
+`OVERLOADED` until every Loom process keeps the option (rule 1022).
 
 **Removal and a revoked credential.** Removing a rolling source purges every copy it
 wrote within `LOOM_ROLLING_REVOCATION_PURGE_S` of the removal, its terms keeping none

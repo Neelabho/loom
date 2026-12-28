@@ -19,6 +19,7 @@ from pydantic import ValidationError as WireError
 
 from server.auth import machines
 from server.auth.jwt import AuthInfo
+from server.core import instances
 from server.core.errors import LoomServerError
 from server.core.hashing import sha256_text
 from server.knowledge.api.models_sources import (
@@ -54,7 +55,7 @@ def fleet(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         return migration <= state["at"]
 
     monkeypatch.setattr(machines, "fleet_at", _fleet_at)
-    monkeypatch.setattr(machines, "fleet_at_cached", _fleet_at_cached)
+    monkeypatch.setattr(instances, "fleet_at_cached", _fleet_at_cached)
     monkeypatch.setattr("server.core.ch.get_client", lambda: None)
     return state
 

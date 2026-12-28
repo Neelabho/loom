@@ -2290,7 +2290,7 @@ async def rolling_revocation(
     from server.knowledge.app import revocation_purge, source_revocation
 
     clock_runs = turn.token_answer == "refused" and rolling.rolling_of(src) is not None
-    if clock_runs and not await machines.fleet_at_cached(TERMS_ATTESTATION_MIGRATION):
+    if clock_runs and not await instances.fleet_at_cached(TERMS_ATTESTATION_MIGRATION):
         return
     now = utc_now()
     code = source_revocation.TOKEN_REFUSED if clock_runs else None
@@ -5354,14 +5354,11 @@ async def _write_mirrored_state(
         # The scheduler reads it from this row (`disabled_released`): a reason code, the
         # admin action and a time, nothing about what the mirror holds.
         shown["disabled"] = turn.disabled
-    if HINTED_AT in turn.kind_state:
-        shown[HINTED_AT] = turn.kind_state[HINTED_AT]
-    if PENDING_OLDEST in turn.kind_state:
-        shown[PENDING_OLDEST] = turn.kind_state[PENDING_OLDEST]
-    if turn.token_answer:
-        # A rolling source's revoked-token clock, times alone: a refused turn knows no
-        # mirror (`rolling_revocation`).
-        shown.update({k: v for k, v in turn.kind_state.items() if k in REVOKED_CLOCK_KEYS})
+    # Times alone, as the turn recorded them: a change notice's, a waiting channel's, and
+    # a rolling source's revoked-token clock, which a refused turn runs knowing no mirror
+    # (`rolling_revocation`).
+    timed = (HINTED_AT, PENDING_OLDEST, *(REVOKED_CLOCK_KEYS if turn.token_answer else ()))
+    shown.update({k: turn.kind_state[k] for k in timed if k in turn.kind_state})
     # A recording walk's progress, kept until a turn walks again: never its cursor or a
     # user.
     shown.update({k: v for k, v in turn.kind_state.items() if k in recording_scope.PROGRESS_KEYS})

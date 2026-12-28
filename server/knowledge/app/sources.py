@@ -221,6 +221,7 @@ from server.knowledge.domain import (
     rate_budget,
     recording_scope,
     reference_rules,
+    rolling,
     source_containers,
 )
 from server.knowledge.domain import mail_guard as mail_rules
@@ -546,25 +547,18 @@ def options_shown(src: KnowledgeSource, *, shown: bool = True) -> dict[str, Any]
     }
 
 
-async def removals_purge(srcs: Sequence[KnowledgeSource]) -> bool:
-    """Whether a removal of a rolling source among `srcs` purges its copies: once every
-    live process finishes such a purge (TERMS_ATTESTATION_MIGRATION, read from the
-    process's fleet cache); False with none rolling, and no fleet read."""
-    if not any(rolling.rolling_of(s) is not None for s in srcs):
-        return False
-    return await machines.fleet_at_cached(domain.TERMS_ATTESTATION_MIGRATION)
-
-
-def terms_shown(src: KnowledgeSource, *, shown: bool, purges: bool) -> dict[str, Any]:
+async def terms_shown(src: KnowledgeSource, *, shown: bool) -> dict[str, Any]:
     """An entry's `terms_attested_at`, to a caller `shown` the items, and
     `removal_purges`: whether removing the source deletes every copy it wrote, an active
-    rolling source's once removals purge (`removals_purge`)."""
+    rolling source's once every live process finishes such a purge
+    (TERMS_ATTESTATION_MIGRATION, read from the process's fleet cache; no read for another
+    source)."""
     stored = src.kind_options.get(rolling.ATTESTATION_KEY) if shown else None
     at = stored.get("at") if isinstance(stored, Mapping) else None
-    return {
-        "terms_attested_at": at if isinstance(at, str) else "",
-        "removal_purges": purges and src.active and rolling.rolling_of(src) is not None,
-    }
+    purges = src.active and rolling.rolling_of(src) is not None
+    if purges:
+        purges = await instances.fleet_at_cached(domain.TERMS_ATTESTATION_MIGRATION)
+    return {"terms_attested_at": at if isinstance(at, str) else "", "removal_purges": purges}
 
 
 def _private_sent(options: KnowledgeSourceKindOptions | None) -> bool:
@@ -1196,13 +1190,19 @@ def _update_sent(
     return sent
 
 
-def _update_options(src: KnowledgeSource, sent: Mapping[str, Any]) -> dict[str, Any]:
+def _update_options(
+    src: KnowledgeSource, sent: Mapping[str, Any], mine_decisions: bool | None
+) -> dict[str, Any]:
     """The kind options an update leaves `src` with: `sent` parsed over the stored ones,
-    a tracker source's private-team options refused first. Its lifecycle options are
-    checked on the items the update leaves (`_commit_update`)."""
+    a tracker source's private-team options refused first, and mining turned on
+    (`mine_decisions`) refused on them (`_require_mined`), since a terms attestation sent
+    beside it can lift the window. Its lifecycle options are checked on the items the
+    update leaves (`_commit_update`)."""
     if src.kind == "linear":
         _require_private_teams_unchanged(sent)
-    return kinds.parse_kind_options(src.kind, sent, prior=src.kind_options)
+    options = kinds.parse_kind_options(src.kind, sent, prior=src.kind_options)
+    _require_mined(dataclasses.replace(src, kind_options=options), mine_decisions)
+    return options
 
 
 def _require_private_teams_unchanged(sent: Mapping[str, Any]) -> None:
@@ -2155,7 +2155,6 @@ async def handle_knowledge_source_list(
         admin_role=viewer.admin,
         op="knowledge.source.list",
     )
-    purges = await removals_purge(found)
     rated: list[KnowledgeSource] = []  # the sources whose budget the caller may be shown
     shown_details: list[bool] = []  # per source, whether the caller is shown its details
     synced: set[str] = set()  # the sources whose sync block the caller is shown
@@ -2205,7 +2204,7 @@ async def handle_knowledge_source_list(
                 discover_org_wide=s.discover_org_wide,
                 repo=s.repo,
                 **options_shown(s, shown=details),
-                **terms_shown(s, shown=details, purges=purges),
+                **await terms_shown(s, shown=details),
                 worker=registration.worker,
                 excluded=len(_shown_exclusions(s, excluded)),
                 card=cards.summaries.get(s.name),
@@ -2870,7 +2869,7 @@ async def handle_knowledge_source_inspect(
             identity_kind=src.identity_kind if src.identity_stream else "",
             repo=src.repo,
             **options_shown(src, shown=details),
-            **terms_shown(src, shown=details, purges=await removals_purge([src])),
+            **await terms_shown(src, shown=details),
             worker=registration.worker,
             assignment=_own_assignment(src, assignment),
             exclusions=[
@@ -4680,9 +4679,9 @@ async def _update(
         # mining turned on included, is refused as one (SOURCE_WORKER_OWNED), and of a
         # native source as a change of its own (`paused_alone`).
         return await _set_paused(src, input, input.paused)
-    if not domain.served(src):
-        # A native source is judged on the kind options the update leaves it with, below.
-        _require_mined(src, input.mine_decisions)
+    # A native source's mining is judged on the kind options the update leaves it with
+    # (`_update_options`).
+    _require_mined(src, None if domain.served(src) else input.mine_decisions)
     _require_native(src)
     if input.repo is not None and not domain.served(src):
         raise BadConfigError(_MIRRORED_REPO)
@@ -4708,10 +4707,7 @@ async def _update(
         return await slack_sources.update(src, input)
     sent = _update_sent(src, input.kind_options)
     config = await _config_change(src, input.config) if input.config is not None else None
-    options = _update_options(src, sent)
-    # On the options the update leaves: a terms attestation sent beside mining can lift
-    # the window.
-    _require_mined(dataclasses.replace(src, kind_options=options), input.mine_decisions)
+    options = _update_options(src, sent, input.mine_decisions)
     if sent:
         await _require_kind_options_settable(src, sent, options)
     repo = await _source_repo(input.org, input.repo) if input.repo is not None else None
@@ -5872,7 +5868,7 @@ def _require_mined(
     """Refuse turning mining on, or setting mining `options`, for a source whose documents
     are never mined (`mining.refuse`), judged on the kind options `src` holds: an update
     judges a native source on the ones it leaves it with, once they are parsed
-    (`_update`)."""
+    (`_update_options`)."""
     mining.refuse(mining.refusal(src), mine_decisions, options is not None)
 
 

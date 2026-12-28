@@ -5963,7 +5963,7 @@ class _Revoked:
         monkeypatch.setattr(source_sync.source_ops, "sources_lease", _lease)
         monkeypatch.setattr(source_sync.revocation_queue, "of_sources", _of_sources)
         monkeypatch.setattr(revocation_purge, "queue", _queue)
-        monkeypatch.setattr(source_sync.machines, "fleet_at_cached", _fleet_at_cached)
+        monkeypatch.setattr(source_sync.instances, "fleet_at_cached", _fleet_at_cached)
 
     def turn_at(self, minutes: float) -> dict[str, Any]:
         """One turn `minutes` after the first; the sync state it leaves."""

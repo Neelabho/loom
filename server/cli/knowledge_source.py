@@ -4710,27 +4710,16 @@ def _cmd_update(args: argparse.Namespace) -> int:
         body["expected_notice_sha256"] = args.notice_sha256
     if getattr(args, "members_notified", False):
         body["members_notified"] = True
-    if args.kind_option:
-        options = _kind_options(args.kind_option)
-        if options is None:
-            return 2
+    options = _update_kind_options(args)
+    if options is None:
+        return 2
+    if options:
         body["kind_options"] = options
-    if args.rolling_days is not None:
-        # The server checks the bound: an update names no kind to check it by here.
-        body["kind_options"] = {**body.get("kind_options", {}), "rolling_days": args.rolling_days}
-    if args.terms_attestation is not None:
-        attestation = {"reference": args.terms_attestation}
-        body["kind_options"] = {**body.get("kind_options", {}), "terms_attestation": attestation}
     if args.config is not None or args.participants_notified:
         config = _update_config(args)
         if config is None:
             return 2
         body["config"] = config
-    if args.private_repositories_attested:
-        body["kind_options"] = {
-            **body.get("kind_options", {}),
-            "private_repositories_attested": True,
-        }
     check = _AppliedCheck(body)
 
     def show(out: dict[str, Any]) -> None:
@@ -4742,6 +4731,22 @@ def _cmd_update(args: argparse.Namespace) -> int:
         args, "knowledge.source.update", body, show=show, refused=_update_refusal, whole=True
     )
     return check.exit_code(code)
+
+
+def _update_kind_options(args: argparse.Namespace) -> dict[str, Any] | None:
+    """The kind options an update's flags set: `--kind-option`, then each typed flag over
+    it; None once a `--kind-option` is refused, which is printed."""
+    options = _kind_options(args.kind_option) if args.kind_option else {}
+    if options is None:
+        return None
+    if args.rolling_days is not None:
+        # The server checks the bound: an update names no kind to check it by here.
+        options["rolling_days"] = args.rolling_days
+    if args.terms_attestation is not None:
+        options["terms_attestation"] = {"reference": args.terms_attestation}
+    if args.private_repositories_attested:
+        options["private_repositories_attested"] = True
+    return options
 
 
 def _mining_update(args: argparse.Namespace) -> int:
