@@ -189,7 +189,7 @@ def test_the_memory_stack_pulls_only_the_callers_procedures(
         monkeypatch.setattr("server.memory.app.procedure.handle_procedure_match", _match)
         fill = stack._StackFill(budget=1000)
         inp = MemoryStackInput(org="o", namespace="ns", agent="a", seed_query="release")
-        asyncio.run(stack._stack_procedures(inp, fill))
+        stack._stack_procedures(inp, fill, asyncio.run(stack._matched_procedures(inp)))
 
     assert [e.memory_key for e in fill.entries] == ["procedure_mine"]
     assert fill.entries[0].actor == mine

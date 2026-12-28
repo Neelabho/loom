@@ -31,6 +31,7 @@ from server.knowledge.domain.access_list import AccessList
 from server.knowledge.store import field_classes as field_classes_store
 from server.knowledge.store import source_candidates
 from server.memory.api.models_lifecycle import MemoryStackInput, _StackEntry
+from server.memory.api.models_procedure import _ProcedureMatch
 from server.memory.app import stack
 from server.observability import degradations
 from server.settings import settings
@@ -546,12 +547,24 @@ async def test_a_copy_only_the_mixed_selection_holds_is_served_with_its_source_s
     assert (store.document_reads, store.state_reads) == reads
 
 
-async def test_the_procedures_and_the_knowledge_section_run_together(world, monkeypatch):
-    """A stack that matches procedures collects its knowledge beside them, so the
-    knowledge section's reads run beside the procedure match. The procedures here end
-    only once the knowledge section's first search has begun. Fails when the two run one
-    after the other: the procedures wait out their bound. The entries keep their order,
-    the procedure ahead of the knowledge."""
+def _procedure(situation: str) -> _ProcedureMatch:
+    return _ProcedureMatch(
+        name=situation,
+        situation=situation,
+        steps=[],
+        similarity=0.9,
+        memory_key=situation,
+        namespace="docs",
+    )
+
+
+async def test_the_procedure_match_runs_beside_the_listing_and_the_knowledge(world, monkeypatch):
+    """A stack that matches procedures starts the match with its listing and collects its
+    knowledge beside the match. Here the recent layer ends only once the match has begun,
+    and the match only once the knowledge section's first search has begun. Fails when the
+    match waits for the listing, or the knowledge for the match: the waiting side runs out
+    its bound. The entries keep their order: the listing's, the procedure, the knowledge."""
+    matching = asyncio.Event()
     searching = asyncio.Event()
     ranked = search.hybrid_search
 
@@ -559,20 +572,18 @@ async def test_the_procedures_and_the_knowledge_section_run_together(world, monk
         searching.set()
         return await ranked(query)
 
-    async def procedures(_input, fill):
+    async def recent(_ch, _input, _fill):
+        await asyncio.wait_for(matching.wait(), 5)
+        return ""
+
+    async def matched(_input):
+        matching.set()
         await asyncio.wait_for(searching.wait(), 5)
-        fill.add(
-            _StackEntry(
-                section="procedure",
-                memory_key="deploy",
-                memory_type="procedure",
-                value="matched",
-                tokens=1,
-            )
-        )
+        return [_procedure("matched")]
 
     monkeypatch.setattr(search, "hybrid_search", searched)
-    monkeypatch.setattr(stack, "_stack_procedures", procedures)
+    monkeypatch.setattr(stack, "_stack_recent", recent)
+    monkeypatch.setattr(stack, "_matched_procedures", matched)
     asked = request().model_copy(update={"procedure_limit": 2})
     checked = await stack.run_checked_stack(asked, world.plan)
     values = [entry.value for entry in checked.output.entries]
@@ -580,15 +591,75 @@ async def test_the_procedures_and_the_knowledge_section_run_together(world, monk
     assert world.state.queries == [2, 8]
 
 
+async def test_the_procedures_fill_after_the_listing_however_soon_they_are_matched(
+    world, monkeypatch
+):
+    """Procedures matched before the listing ends still fill the stack after it, from the
+    budget it leaves: the second procedure no longer fits. Fails when a procedure is added
+    as soon as it is matched."""
+    matched_all = asyncio.Event()
+
+    async def recent(_ch, _input, fill):
+        await asyncio.wait_for(matched_all.wait(), 5)
+        fill.add(
+            _StackEntry(
+                section="recent_recall",
+                memory_key="r",
+                memory_type="semantic",
+                value="recent",
+                tokens=196,
+            )
+        )
+        return ""
+
+    async def matched(_input):
+        matched_all.set()
+        return [_procedure("a" * 8), _procedure("b" * 8)]
+
+    monkeypatch.setattr(stack, "_stack_recent", recent)
+    monkeypatch.setattr(stack, "_matched_procedures", matched)
+    asked = request(token_budget=200).model_copy(
+        update={"procedure_limit": 2, "include_knowledge": False}
+    )
+    output = (await stack.run_checked_stack(asked, world.plan)).output
+    assert [entry.value for entry in output.entries] == ["prefix", "recent", "a" * 8]
+    assert output.truncated
+
+
+async def test_a_listing_that_fails_stops_the_procedure_match(world, monkeypatch):
+    """A listing layer that raises while the procedure match is in flight fails the stack
+    and stops the match, so no search outlives it. Fails when the match is left running."""
+    matching = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def matched(_input):
+        matching.set()
+        try:
+            # The stack cancels it long before, unless it leaves it running.
+            await asyncio.sleep(5)
+        finally:
+            stopped.set()
+
+    async def pinned(_ch, _input, _fill):
+        await asyncio.wait_for(matching.wait(), 5)
+        raise RuntimeError("pinned")
+
+    monkeypatch.setattr(stack, "_matched_procedures", matched)
+    monkeypatch.setattr(stack, "_stack_pinned", pinned)
+    asked = request().model_copy(update={"procedure_limit": 2})
+    with pytest.raises(RuntimeError, match="pinned"):
+        await stack.run_checked_stack(asked, world.plan)
+    assert stopped.is_set()
+
+
 @pytest.mark.parametrize(
     "asked", [{"seed_query": "", "procedure_limit": 3}, {"procedure_limit": 0}]
 )
 async def test_a_stack_that_asks_for_no_procedure_matches_none(monkeypatch, asked):
-    """The procedure section holds its own condition, so the stack collects it beside the
-    knowledge whatever the request asks: with no `seed_query`, or a `procedure_limit` of
-    0, it matches no procedure and notes nothing. Fails when the section leaves the
-    condition to its caller: the match refuses its input and the stack is noted
-    `procedures_dropped`."""
+    """The procedure match holds its own condition, so the stack starts it whatever the
+    request asks: with no `seed_query`, or a `procedure_limit` of 0, it matches no
+    procedure and notes nothing. Fails when the match leaves the condition to its caller:
+    procedure.match refuses its input and the stack is noted `procedures_dropped`."""
     matched = []
 
     async def match(match_input):
@@ -596,10 +667,9 @@ async def test_a_stack_that_asks_for_no_procedure_matches_none(monkeypatch, aske
         raise RuntimeError("no match is asked for")
 
     monkeypatch.setattr("server.memory.app.procedure.handle_procedure_match", match)
-    fill = stack._StackFill(budget=1000)
     with degradations.scoped() as noted:
-        await stack._stack_procedures(request().model_copy(update=asked), fill)
-    assert (matched, fill.entries, noted) == ([], [], [])
+        matches = await stack._matched_procedures(request().model_copy(update=asked))
+    assert (matched, matches, noted) == ([], [], [])
 
 
 async def test_optional_wider_failure_keeps_the_first_ordinary_pass_without_retry(world, caplog):

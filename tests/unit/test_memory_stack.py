@@ -189,7 +189,8 @@ async def test_a_procedure_entry_names_the_class_its_guidance_reads(
 
     monkeypatch.setattr("server.memory.app.procedure.handle_procedure_match", handle)
     fill = stack._StackFill(budget=1000)
-    await stack._stack_procedures(_INPUT.model_copy(update={"seed_query": "release"}), fill)
+    asked = _INPUT.model_copy(update={"seed_query": "release"})
+    stack._stack_procedures(asked, fill, await stack._matched_procedures(asked))
     assert [(e.memory_key, e.source_class) for e in fill.entries] == [
         ("copied", "imported"),
         ("ours", ""),

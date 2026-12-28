@@ -1170,6 +1170,9 @@ async def test_a_memory_stack_on_a_full_org_drops_its_knowledge_and_serves_the_r
     async def _no_rows(*_args: Any) -> str:
         return ""
 
+    async def _no_matches(*_args: Any) -> list[Any]:
+        return []
+
     async def _knowledge(*_args: Any) -> Any:
         seen["knowledge"] = scan_slots.current_account()
         await client.query_all("SELECT 'knowledge'")
@@ -1177,7 +1180,7 @@ async def test_a_memory_stack_on_a_full_org_drops_its_knowledge_and_serves_the_r
     monkeypatch.setattr(stack, "_stack_profile", _profile)
     monkeypatch.setattr(stack, "_stack_pinned", _no_rows)
     monkeypatch.setattr(stack, "_stack_recent", _no_rows)
-    monkeypatch.setattr(stack, "_stack_procedures", _no_rows)
+    monkeypatch.setattr(stack, "_matched_procedures", _no_matches)
     monkeypatch.setattr(stack_knowledge, "collect", _knowledge)
     with tenant_slots.hold("acme"):
         out = await stack.handle_memory_stack(
@@ -1192,6 +1195,50 @@ async def test_a_memory_stack_on_a_full_org_drops_its_knowledge_and_serves_the_r
     assert driver.settings == []
     assert [entry.value for entry in out.entries] == ["prefers short answers"]
     assert any(n.startswith("memory.stack: knowledge_dropped") for n in degradations.current())
+
+
+async def test_a_memory_stack_counts_its_two_searches_on_one_claim_and_its_listing_on_none(
+    table: _Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stack's procedure match runs beside its listing, yet only the match and the
+    knowledge search count on the org's scan slots, both on one claim; the listing's reads
+    count on none. Fails when the listing's reads take the claim, or the match runs
+    outside it."""
+    from server.memory.api.models_lifecycle import MemoryStackInput
+    from server.memory.app import stack, stack_knowledge
+
+    table.seed("acme", 2, 0)
+    listing: list[Any] = []
+    searches: dict[str, Any] = {}
+
+    async def _listed(*_args: Any) -> str:
+        listing.append(scan_slots.current_account())
+        return ""
+
+    async def _matched(*_args: Any) -> list[Any]:
+        searches["procedures"] = scan_slots.current_account()
+        return []
+
+    async def _knowledge(*_args: Any) -> Any:
+        searches["knowledge"] = scan_slots.current_account()
+
+    for layer in ("_stack_profile", "_stack_pinned", "_stack_recent"):
+        monkeypatch.setattr(stack, layer, _listed)
+    monkeypatch.setattr(stack, "_matched_procedures", _matched)
+    monkeypatch.setattr(stack_knowledge, "collect", _knowledge)
+    await stack.handle_memory_stack(
+        MemoryStackInput(
+            org="acme",
+            namespace="ns",
+            agent="a",
+            include_knowledge=True,
+            seed_query="why",
+            procedure_limit=2,
+        )
+    )
+    assert listing == [None, None, None]
+    assert searches["procedures"] is not None
+    assert searches["procedures"] is searches["knowledge"]
 
 
 async def test_a_context_pack_on_a_full_org_still_serves_its_listings(
