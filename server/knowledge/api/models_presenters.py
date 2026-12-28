@@ -68,7 +68,10 @@ class KnowledgeSourcePresenterSetOutput(BaseModel):
     notice_version: int = Field(
         description="The notice version your row records: the one you presented under."
     )
-    consented_at: datetime = Field(description="When you presented (UTC).")
+    consented_at: datetime = Field(
+        description="When you began presenting (UTC): a present made while you present or "
+        "wait keeps it, and with it your place among those waiting."
+    )
     changed: bool = Field(
         description="Whether this call wrote a row: false for a stop of a row already stopped."
     )
@@ -89,19 +92,22 @@ class KnowledgeSourcePresentable(BaseModel):
     notice_version: int = Field(description="The current notice's version, which a present echoes.")
     first_listing_state: FirstListingStateName = Field(
         default="",
-        description="Your first listing since you presented: `in_progress` until it "
-        "completes, `complete`, `failed` (the next one runs at the source's cadence), or '' "
-        "when you hold no presenter row.",
+        description="While you present, your first listing since you presented: "
+        "`in_progress` until it completes, `complete`, or `failed` (the next one runs at "
+        "the source's cadence); '' while you wait, after you stop, and when you hold no "
+        "presenter row.",
     )
     readable_from: datetime | None = Field(
         default=None,
-        description="When your last complete listing started (UTC): the items it held are "
-        "readable to you while it is within the source's bound. Null before your first "
+        description="When your last complete listing started (UTC): the source stores the "
+        "items it held under your presenter set while it is within the source's bound. An "
+        "observed source's copies admit no reader in this build. Null before your first "
         "complete listing, and when you are not presenting.",
     )
     readable_count: int = Field(
         default=0,
-        description="Items your last complete listing holds that the source stores for you.",
+        description="Items your last complete listing holds that the source stores, under "
+        "your presenter set.",
     )
     held_back_count: int = Field(
         default=0,
@@ -111,6 +117,12 @@ class KnowledgeSourcePresentable(BaseModel):
     single_presenter_opt_in: bool = Field(
         default=False,
         description="Whether you opted in to storing the items only you can open.",
+    )
+    single_presenter_offered: bool = Field(
+        default=True,
+        description="Whether the source offers that opt-in (its single_presenter_offer kind "
+        "option): while it does not, the items only one presenter opens are held back "
+        "whatever you chose.",
     )
 
 

@@ -8,8 +8,8 @@ table holds, its spaces unsorted or repeated, a written row that reads back othe
 read that takes an older version or another person's row, a count that counts stopped
 rows or the caller's own, a write that returns before it commits, and a removal that
 leaves the source's rows or deletes another source's. Of a listing: an address read
-from a presenter's older listing or another source's, a page that repeats or skips an
-address, a dropped address the new listing still holds, and a presenter set read from
+from a presenter's older listing, a stopped or waiting presenter's, or another source's,
+an address repeated or skipped, a dropped address the new listing still holds, and a presenter set read from
 another mirror.
 """
 
@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -25,7 +26,7 @@ import pytest
 from server.knowledge.domain.observed import PresenterState
 from server.knowledge.store import presenters as store
 from tests.unit.ch_fake import RecordingCH
-from tests.unit.clickhouse_local import CLICKHOUSE, LocalCH, ddl
+from tests.unit.clickhouse_local import CLICKHOUSE, KeptCH, LocalCH, ddl
 from tests.unit.schema_ddl import columns
 
 ORG = "acme"
@@ -219,43 +220,65 @@ def _inserts(rows: list[store.ListingRow]) -> list[str]:
     ]
 
 
-class _TimedCH(LocalCH):
-    """A `LocalCH` that answers `edited_at` as the server's client does: a naive datetime,
-    not the text clickhouse-local prints."""
-
-    async def query_all(self, sql: str, params: dict[str, Any] | None = None, **kw: Any) -> Any:
-        rows = await super().query_all(sql, params, **kw)
-        for r in rows:
-            if isinstance(r.get("edited_at"), str):
-                r["edited_at"] = datetime.fromisoformat(r["edited_at"])
-        return rows
+def _presenters(*rows: tuple[str, str, str, int]) -> str:
+    """The presenter rows of SID, each (person, state, complete_pass, version)."""
+    values = ", ".join(
+        f"('{ORG}', 'support', '{SID}', '{person}', '{state}', '{pass_id}', {version})"
+        for person, state, pass_id, version in rows
+    )
+    return (
+        f"INSERT INTO {store.TABLE} (org, namespace, source_id, person, state, complete_pass, "
+        f"version) VALUES {values}"
+    )
 
 
 @pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
 @pytest.mark.asyncio
-async def test_the_current_listings_group_each_address_with_its_presenters() -> None:
+async def test_the_current_listings_group_each_address_with_its_presenters(
+    tmp_path: Path,
+) -> None:
     """Fails when an address is read from a listing that is not its presenter's current
-    one, one presenter's rows are read apart, a page repeats or skips an address, or the
-    presenter who listed it first is not the one a new revision is fetched through."""
+    one (an older pass, an older row version, a stopped or waiting presenter's, another
+    source's), one presenter's rows are read apart, an address is repeated or skipped, an
+    equal presenter list is held twice, or the presenter who listed it first is not the
+    one a new revision is fetched through."""
+    presenting, stopped = PresenterState.PRESENTING.value, PresenterState.STOPPED.value
     rows = [
         _listing("b@example.com", "p2", "kb://a", minute=1),
         _listing("a@example.com", "p1", "kb://a", minute=5),
         _listing("a@example.com", "p1", "kb://b", minute=2),
-        # An older listing of a, and another source's: neither is current.
+        _listing("b@example.com", "p2", "kb://b", minute=3),
+        # An older listing of a, a stopped and a waiting presenter's, and another
+        # source's: none is current.
         _listing("a@example.com", "p0", "kb://c"),
+        _listing("c@example.com", "p3", "kb://c"),
+        _listing("d@example.com", "p4", "kb://c"),
         dataclasses.replace(_listing("a@example.com", "p1", "kb://d"), source_id="other"),
     ]
-    ch = _TimedCH(ddl("knowledge_presenter_listing"), *_inserts(rows))
-    current = {"a@example.com": "p1", "b@example.com": "p2"}
-    first = await store.current_addresses(ORG, SID, current, limit=1, ch=ch)  # type: ignore[arg-type]
-    assert [(f.address, f.presenters, f.first) for f in first] == [
-        ("kb://a", ("a@example.com", "b@example.com"), "b@example.com")
+    ch = KeptCH(
+        tmp_path,
+        ddl("knowledge_source_presenters"),
+        ddl("knowledge_presenter_listing"),
+        *_inserts(rows),
+        # a's older row pointed at p0; c stopped after listing p3; d waits.
+        _presenters(("a@example.com", presenting, "p0", 1)),
+        _presenters(
+            ("a@example.com", presenting, "p1", 2),
+            ("b@example.com", presenting, "p2", 1),
+            ("c@example.com", stopped, "p3", 1),
+            ("d@example.com", PresenterState.WAITING.value, "p4", 1),
+        ),
+    )
+    found = await store.current_addresses(ORG, SID, ch=ch)  # type: ignore[arg-type]
+    both = ("a@example.com", "b@example.com")
+    assert [(f.address, f.presenters, f.first) for f in found] == [
+        ("kb://a", both, "b@example.com"),
+        ("kb://b", both, "a@example.com"),
     ]
+    assert found[0].presenters is found[1].presenters
     # The latest edit any current listing gave, read back aware.
-    assert first[0].edited_at == datetime(2026, 12, 1, 9, 5, tzinfo=UTC)
-    rest = await store.current_addresses(ORG, SID, current, after="kb://a", limit=10, ch=ch)  # type: ignore[arg-type]
-    assert [(f.address, f.presenters) for f in rest] == [("kb://b", ("a@example.com",))]
-    assert await store.current_addresses(ORG, SID, {}, limit=10, ch=ch) == []  # type: ignore[arg-type]
+    assert found[0].edited_at == datetime(2026, 12, 1, 9, 5, tzinfo=UTC)
+    assert await store.current_addresses(ORG, "other", ch=ch) == []  # type: ignore[arg-type]
 
 
 @pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")

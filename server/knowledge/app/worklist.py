@@ -1,7 +1,8 @@
 """What the knowledge plane lists in a namespace's worklist: the open problem reports,
 the regression suites whose draft cases wait, the Slack channels waiting for their
-notice (the one that names decision mining among them), the ones a propose item offered
-and the source extractor versions whose links serve as leads, to its admins, the
+notice (the one that names decision mining among them), the ones a propose item offered,
+the source extractor versions whose links serve as leads and the observed sources where
+people wait to be listed, to its admins, the
 corrections that stopped or whose change plan waits for review and the agents' document
 drafts waiting for a person, to its writers, and the document sections that may be stale,
 to every reader, each with the open drafts of its document to a writer."""
@@ -11,6 +12,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Any
 
 from server.core.ch import own_write_reads
@@ -27,6 +29,7 @@ from server.knowledge.domain.sections import SectionLookup, from_record
 from server.knowledge.domain.slack import MINING_PENDING_NOTICE
 from server.knowledge.domain.sources import (
     follow_item,
+    is_observed,
     mines,
     propose_item,
     served,
@@ -45,6 +48,7 @@ from server.memory.domain.worklist import (
     DOCUMENT_DRAFT,
     EXTRACTOR_AUDIT_DUE,
     LISTING_ROLES,
+    OBSERVED_WAITING,
     STALE_SECTION,
     Caller,
     Entry,
@@ -363,6 +367,44 @@ async def extractors_due(
         for d in due[:limit]
     ]
     return len(due), False, entries
+
+
+async def observed_waiting(
+    org: str, namespace: str, limit: int, caller: Caller
+) -> tuple[int, bool, list[Entry]]:
+    """The namespace's observed sources where people wait to be listed, one entry a
+    source, the longest waiting first: the whole count, and at most `limit` of them. The
+    kind's listing role already asked the caller for admin, the role that sets a source's
+    cadence. An entry names the source and, in its label, the smallest listing cadence
+    that lists every presenter and every waiting person (`observed_listing.waiting`),
+    and waits since the first of them presented; never a person, and no count of them.
+    The count is exact: a namespace holds few observed sources."""
+    # Imported here: the listing pass imports the source handlers.
+    from server.knowledge.app import observed_listing
+
+    rows: list[tuple[datetime, str, int]] = []
+    # A cadence an admin just set, or a present just made, counts on the next read.
+    with own_write_reads():
+        for src in await sources_store.list_sources(org, namespace):
+            if is_observed(src) and (found := await observed_listing.waiting(src)) is not None:
+                rows.append((found.since, src.name, found.smallest_cadence_s))
+    rows.sort()
+    entries = [
+        Entry(
+            kind=OBSERVED_WAITING,
+            target_kind="source",
+            # The source whose cadence knowledge.source.update sets.
+            target_key=name,
+            agent="-",
+            ref="",
+            revision=None,
+            state="waiting",
+            label=f"listing_cadence_s {smallest} or more lists everyone waiting"[:LABEL_CHARS],
+            waiting_since=to_naive_utc(since),
+        )
+        for since, name, smallest in rows[:limit]
+    ]
+    return len(rows), False, entries
 
 
 # The stale sections one count reads; past it the count is capped.

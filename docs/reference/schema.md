@@ -327,7 +327,7 @@ the `loom` tables each view reads, and, for each materialized view, its target, 
 | `knowledge_ingestions` | `ReplacingMergeTree(version)` | `(org, namespace, ingestion_id)` |  | `toDateTime(updated_at) + toIntervalDay(30)` |  |
 | `knowledge_mirror_latch` | `KeeperMap('/loom/knowledge_mirror_latch')` |  |  |  |  |
 | `knowledge_mirrors` | `ReplacingMergeTree(version)` | `(org, namespace, mirror)` |  |  |  |
-| `knowledge_presenter_listing` | `MergeTree` | `(org, source_id, presenter, pass_id, address)` |  | `toDateTime(listed_at) + toIntervalSecond(1209600)` |  |
+| `knowledge_presenter_listing` | `MergeTree` | `(org, source_id, presenter, pass_id, address)` | `toYYYYMMDD(listed_at)` | `toDateTime(listed_at) + toIntervalSecond(1209600)` |  |
 | `knowledge_presenter_sets` | `ReplacingMergeTree` | `(org, mirror, set_id)` |  |  |  |
 | `knowledge_reports` | `ReplacingMergeTree(version)` | `(org, namespace, report_id)` |  |  |  |
 | `knowledge_schema_checks` | `MergeTree` | `(org, namespace, target_kind, target_key, agent, at)` |  |  |  |

@@ -4,7 +4,8 @@ pass (server/knowledge/app/connected_accounts.py, `presenter_access`).
 A defect these fail on: a listing sent through another person's account, through an
 account of another kind or of a connection the person did not present through, through
 one stopped since the pass opened it, for a source that is no longer observed or active,
-or while mirrors do not serve.
+or while mirrors do not serve; a request sent after the person stopped presenting, or
+presented again through another connection, since the pass read their row.
 """
 
 from __future__ import annotations
@@ -19,9 +20,11 @@ import pytest
 
 from server.core.errors import ValidationError
 from server.knowledge.app import connected_accounts
+from server.knowledge.domain import observed
 from server.knowledge.domain import sources as domain
 from server.knowledge.domain.connected_accounts import ConnectedAccount
 from server.knowledge.store import connected_accounts as store
+from server.knowledge.store import presenters as presenter_store
 from server.settings import settings
 
 ORG = "acme"
@@ -45,10 +48,32 @@ ACCOUNT = ConnectedAccount(
 )
 
 
+PRESENTING = presenter_store.presenter_row(
+    ORG,
+    "support",
+    WIKI.source_id,
+    PERSON,
+    connection_id="conn-1",
+    consented_at=datetime(2026, 12, 1, tzinfo=UTC),
+    notice_version=observed.NOTICE_VERSION,
+    version=5,
+)
+# The person's own presenter row on WIKI, as each check reads it; None for no row.
+ROWS: dict[str, presenter_store.PresenterRow | None] = {}
+
+
 @pytest.fixture
 def standing(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int]]:
     """The person's own standing reads, each (person, connected since)."""
     reads: list[tuple[str, int]] = []
+    ROWS["now"] = PRESENTING
+
+    async def _own_rows(
+        org: str, source_ids: Any, persons: Any, **_: Any
+    ) -> dict[str, presenter_store.PresenterRow]:
+        assert (org, list(source_ids), list(persons)) == (ORG, [WIKI.source_id], [PERSON])
+        row = ROWS["now"]
+        return {WIKI.source_id: row} if row is not None else {}
 
     async def _serving() -> bool:
         return True
@@ -62,6 +87,7 @@ def standing(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int]]:
     monkeypatch.setattr(connected_accounts.mirror_readiness, "serving", _serving)
     monkeypatch.setattr(connected_accounts, "_require_source_fence", _fence)
     monkeypatch.setattr(connected_accounts, "_standing", _standing)
+    monkeypatch.setattr(presenter_store, "own_rows", _own_rows)
     monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: True)
     return reads
 
@@ -159,3 +185,29 @@ def test_each_request_checks_the_account_again(
 
     asyncio.run(_scenario())
     assert rotated == [(ORG, PERSON, "notion")]
+
+
+@pytest.mark.parametrize(
+    ("row", "stands"),
+    [
+        (dataclasses.replace(PRESENTING, state="waiting"), True),
+        (dataclasses.replace(PRESENTING, state="stopped"), False),
+        (dataclasses.replace(PRESENTING, connection_id="conn-2"), False),
+        (None, False),
+    ],
+)
+def test_each_check_reads_the_person_s_own_presenter_row_again(
+    standing: list[tuple[str, int]],
+    row: presenter_store.PresenterRow | None,
+    stands: bool,
+) -> None:
+    """A person admitted from waiting reads waiting until the pass writes their row; one
+    who stopped, or presented again through another connection, after the pass read the
+    rows sends no further request."""
+    ROWS["now"] = row
+    if stands:
+        _check(ACCOUNT)
+        assert standing == [(PERSON, int(ACCOUNT.connected_at.timestamp()))]  # type: ignore[union-attr]
+    else:
+        _refused(lambda: _check(ACCOUNT), owner=True)
+        assert standing == []

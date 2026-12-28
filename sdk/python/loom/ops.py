@@ -29019,6 +29019,7 @@ class KnowledgeSourceKindOptions(TypedDict, total=False):
     board_rules: NotRequired[Optional[list[str]]]
     unshare_bound_s: NotRequired[Optional[int]]
     listing_cadence_s: NotRequired[Optional[int]]
+    single_presenter_offer: NotRequired[Optional[bool]]
     archived: NotRequired[Optional[Literal["keep", "retire"]]]
     private_teams: NotRequired[Optional["KnowledgeSourcePrivateAccess"]]
     private_teams_attested: NotRequired[Optional[bool]]
@@ -30787,6 +30788,7 @@ class KnowledgeSourcePresentable(TypedDict, total=False):
     readable_count: NotRequired[int]
     held_back_count: NotRequired[int]
     single_presenter_opt_in: NotRequired[bool]
+    single_presenter_offered: NotRequired[bool]
 
 
 class KnowledgeSourceCopyCounts(TypedDict, total=False):

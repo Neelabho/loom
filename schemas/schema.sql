@@ -4501,6 +4501,7 @@ CREATE TABLE IF NOT EXISTS loom.knowledge_presenter_listing
     `listed_at` DateTime64(3, 'UTC')
 )
 ENGINE = MergeTree
+PARTITION BY toYYYYMMDD(listed_at)
 ORDER BY (org, source_id, presenter, pass_id, address)
 TTL toDateTime(listed_at) + toIntervalSecond(1209600)
 SETTINGS non_replicated_deduplication_window = 1000, ttl_only_drop_parts = 1, index_granularity = 8192;

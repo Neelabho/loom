@@ -341,10 +341,6 @@ _CARD_AFTER_ADD = (
     "knowledge.source.update once the source is added"
 )
 _NO_KIND_OPTIONS = "kind_options: only a shared source of a native kind takes them"
-_CADENCE_OBSERVED = (
-    "kind_options.listing_cadence_s: only an observed source (access: observed) lists its "
-    "presenters on a cadence"
-)
 _DUPLICATE_SHARED = (
     "duplicate_reason: only a source holding its own credential that Loom syncs records why "
     "it is kept beside another registration of its upstream"
@@ -2816,7 +2812,7 @@ async def _fill_observed(
 ) -> None:
     """Inspect's `observed` of an observed source, to an administrator of its namespace:
     its presenters by state, its cadence and listing requests. A read that fails leaves
-    it out and is noted."""
+    it out and is logged."""
     if not domain.is_observed(src) or not await viewer.admin(src):
         return
     from server.knowledge.app import observed_listing  # it imports this module
@@ -3310,8 +3306,9 @@ async def _add_admitted(
         _require_unshare_held(
             options[notion_kind.UNSHARE_BOUND.key], notion_kind.unshare_turn_floor_s(), 0
         )
+    _require_access_options(kind, input.access, options)
     if notion_kind.LISTING_CADENCE.key in options:
-        _require_cadence_added(input, options[notion_kind.LISTING_CADENCE.key])
+        _require_cadence_added(options[notion_kind.LISTING_CADENCE.key])
     budget = await _added_rate_budget(input, kind)
     if input.discover_org_wide:
         await _require_discovery(input.org, input.namespace, dry_run=input.dry_run)
@@ -4502,8 +4499,9 @@ async def _require_kind_options_settable(
     a turn counts them) and those its last id pass listed (from its sync state), then any
     option until every process runs the build that reads them, then a github source's
     board rules while its installation does not read the owners' boards. The value goes
-    first, as on an add; an observed source's listing cadence it cannot list its
-    presenters at, and one sent for any other source."""
+    first, as on an add; an option only a source of another access takes
+    (`_require_access_options`), and an observed source's listing cadence it cannot list
+    its presenters at."""
     if src.kind == "notion" and notion_kind.UNSHARE_BOUND.key in sent:
         pages = await store.count_items(src.org, *domain.home(src))
         last = notion_kind.UnsharePass.of((await sync_detail(src)).get(notion_kind.UNSHARE))
@@ -4513,6 +4511,7 @@ async def _require_kind_options_settable(
             notion_kind.unshare_min_bound(pages, last.listed, rps),
             max(pages, last.listed),
         )
+    _require_access_options(src.kind, src.access, sent)
     if notion_kind.LISTING_CADENCE.key in sent:
         await _require_cadence_settable(src, options[notion_kind.LISTING_CADENCE.key])
     # The items a change writes are gated in `_update_plan`, after it builds them.
@@ -4524,26 +4523,37 @@ async def _require_kind_options_settable(
             await source_probes.require_boards_readable(_stored_credential(src))
 
 
-def _require_cadence_added(input: KnowledgeSourceAddInput, cadence_s: int) -> None:
-    """Refuse a listing cadence an add sent unless it adds an observed source, and one
-    below a pass's interval or above half the listing bound
-    (`observed_listing.cadence_check`): a new source has no presenter yet."""
+def _require_access_options(kind: str, access: str | None, options: Mapping[str, Any]) -> None:
+    """The kind options only a source of some access takes (`kinds.access_takes`), such
+    as an observed source's listing cadence and single-presenter offer, on a source of
+    that access alone; BAD_CONFIG naming the first one sent to another. An add that
+    sends no access adds a source of none of those."""
+    specs = (kinds.option_spec(kind, k) for k in options)
+    held = access or ""
+    if found := next((o for o in specs if o and not kinds.access_takes(o, held)), None):
+        takes = " or ".join(sorted(found.for_access or ()))
+        raise BadConfigError(
+            f"kind_options.{found.key}: only a source of access {takes} takes it",
+            reason="kind_options",
+        )
+
+
+def _require_cadence_added(cadence_s: int) -> None:
+    """Refuse an observed source's listing cadence an add sent below a pass's interval or
+    above half the listing bound (`observed_listing.cadence_check`): a new source has no
+    presenter yet."""
     from server.knowledge.app import observed_listing  # it imports this module
 
-    if input.access != domain.OBSERVED_ACCESS:
-        raise BadConfigError(_CADENCE_OBSERVED, reason="kind_options")
     observed_listing.cadence_check(
         cadence_s, presenters=0, items=0, rate_rps=notion_client.DOCUMENTED.rps
     )
 
 
 async def _require_cadence_settable(src: KnowledgeSource, cadence_s: int) -> None:
-    """Refuse a listing cadence an update sent unless the source is observed, and one it
-    cannot list its presenters at (`observed_listing.require_cadence`)."""
+    """Refuse a listing cadence the observed `src` cannot list its presenters at
+    (`observed_listing.require_cadence`)."""
     from server.knowledge.app import observed_listing  # it imports this module
 
-    if not domain.is_observed(src):
-        raise BadConfigError(_CADENCE_OBSERVED, reason="kind_options")
     await observed_listing.require_cadence(src, cadence_s)
 
 

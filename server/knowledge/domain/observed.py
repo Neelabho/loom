@@ -25,6 +25,8 @@ from typing import Final, Protocol
 
 from server.knowledge.domain import document_access
 from server.knowledge.domain.kinds import ListedItem, NativeDocument
+from server.knowledge.domain.kinds.notion import SINGLE_PRESENTER_OFFER
+from server.knowledge.domain.sources import KnowledgeSource
 
 # The migration that adds `loom.knowledge_source_presenters`: `knowledge.source.add`
 # takes `access: observed` only once every live process runs it (`machines.fleet_at`),
@@ -153,6 +155,13 @@ class ListedAddress:
     first: str
 
 
+def single_presenter_offered(src: KnowledgeSource) -> bool:
+    """Whether the observed `src` offers its presenters the opt-in to storing the items
+    only they open (its kind's `single_presenter_offer`, offered unless set false): while
+    it does not, such an item is held back whatever a presenter chose."""
+    return src.kind_options.get(SINGLE_PRESENTER_OFFER.key) is not False
+
+
 def held_back(
     presenters: Sequence[str], private: bool | None, opted_in: Callable[[str], bool]
 ) -> bool:
@@ -248,5 +257,6 @@ __all__ = [
     "listing_requests",
     "presenter_set_id",
     "requests_per_day",
+    "single_presenter_offered",
     "smallest_cadence_s",
 ]

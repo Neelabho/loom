@@ -843,7 +843,7 @@ describe("Present to", () => {
     );
   });
 
-  it("shows a presenter's first listing, then when their items became readable and what was held back", async () => {
+  it("shows a presenter's first listing, then when their last listing started and what was stored or held back", async () => {
     vi.mocked(presenterApi.listPresentable).mockResolvedValue({
       presentable: [
         wiki({ presenter_state: "presenting", first_listing_state: "in_progress" }),
@@ -856,6 +856,16 @@ describe("Present to", () => {
           readable_count: 120,
           held_back_count: 3,
         }),
+        wiki({
+          id: "8a4e0f41-bc3d-4096-8d84-30415c6d7e8f",
+          name: "hr-wiki",
+          presenter_state: "presenting",
+          first_listing_state: "complete",
+          readable_from: "2026-12-21T09:30:00Z",
+          readable_count: 40,
+          held_back_count: 2,
+          single_presenter_offered: false,
+        }),
         wiki({ id: "7f3d9e30-ab2c-4f85-9c73-2f304b5c6d7e", name: "ops-wiki", presenter_state: "waiting" }),
       ],
       notice: NOTICE,
@@ -863,7 +873,13 @@ describe("Present to", () => {
     render(<ConnectedAccounts />);
     const shown = await section();
     expect(shown).toHaveTextContent("Listing your account for the first time");
-    expect(shown).toHaveTextContent("Readable from Dec 20, 08:00 UTC · 120 readable · 3 held back");
+    expect(shown).toHaveTextContent(
+      "Listed Dec 20, 08:00 UTC · 120 stored · 3 held back: only you can open them, and you did not opt in to storing them",
+    );
+    expect(shown).toHaveTextContent(
+      "Listed Dec 21, 09:30 UTC · 40 stored · 2 held back: only you can open them, and this source stores none of those",
+    );
+    expect(shown).not.toHaveTextContent("readable");
     expect(shown).toHaveTextContent("Presented, waiting to be listed");
   });
 

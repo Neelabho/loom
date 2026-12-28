@@ -8,10 +8,12 @@ A defect these fail on: a bot, a minted token or an MCP call presenting for some
 present under an old notice, from a person who lost the collection or whose token does
 not reach it, or with no account of the kind; a present past the cap; a failed grant read
 taken as no access, or as access; a present through a new account keeping the old
-account's listing; a stop refused for an old tab or a lost collection, or written after
+account's listing, or a present made while presenting or waiting losing the person's
+place; a stop refused for an old tab or a lost collection, or written after
 the source's removal; a present or stop that reads the source outside the lease or from a
 lagging replica; a list that shows a source on a collection the caller does not read or
-another person's state, or drops a sent `unresolved` without naming it; and a present the
+another person's state, a listing in progress for a person who waits, or drops a sent
+`unresolved` without naming it; and a present the
 op does not route to the person.
 """
 
@@ -37,6 +39,7 @@ from server.knowledge.app import presenters as app
 from server.knowledge.domain import observed
 from server.knowledge.domain import sources as domain
 from server.knowledge.domain.connected_accounts import ConnectedAccount
+from server.knowledge.domain.kinds import notion
 from server.knowledge.store import connected_accounts as connection_store
 from server.knowledge.store import presenters as store
 from server.knowledge.store import sources as source_store
@@ -344,6 +347,28 @@ def test_a_present_the_source_s_rate_cannot_list_waits_and_a_presenter_keeps_the
     assert out.presenter_state == "presenting" and world.join_reads == [True]
 
 
+@pytest.mark.parametrize("state", ["presenting", "waiting"])
+def test_presenting_again_keeps_the_time_a_person_began_and_so_their_place(
+    world: World, state: str
+) -> None:
+    """Fails when a present made while the person presents or waits moves their
+    `consented_at`, which orders those waiting, so a re-present sends them to the back."""
+    began = datetime(2026, 12, 1, tzinfo=UTC)
+    world.rows[SID] = _row(state=state, consented_at=began)
+    out = asyncio.run(_set(single_presenter_opt_in=True))
+    row = world.written[-1]
+    assert (row.state, row.consented_at, out.consented_at) == (state, began, began)
+    assert row.single_presenter_opt_in and world.join_reads == []
+    # Through another account too: the listing starts again, the place stays.
+    world.account = dataclasses.replace(world.account, connection_id="conn-2")  # type: ignore[arg-type]
+    asyncio.run(_set())
+    assert world.written[-1].consented_at == began
+    # A present after a stop begins again now.
+    world.rows[SID] = _row(state="stopped", consented_at=began)
+    asyncio.run(_set())
+    assert world.written[-1].consented_at > began and world.join_reads == [True]
+
+
 def test_the_list_shows_a_presenter_s_first_listing_and_what_became_readable(
     world: World,
 ) -> None:
@@ -366,6 +391,23 @@ def test_the_list_shows_a_presenter_s_first_listing_and_what_became_readable(
     world.rows[SID] = dataclasses.replace(world.rows[SID], state="waiting")
     [entry] = _list().presentable
     assert (entry.readable_from, entry.readable_count, entry.held_back_count) == (None, 0, 0)
+    # A person who waits has no listing in progress.
+    world.rows[SID] = _row(state="waiting")
+    [entry] = _list().presentable
+    assert entry.first_listing_state == ""
+
+
+def test_the_list_says_whether_the_source_offers_the_single_presenter_opt_in(
+    world: World,
+) -> None:
+    [entry] = _list().presentable
+    assert entry.single_presenter_offered is True
+    world.sources = [
+        dataclasses.replace(s, kind_options={notion.SINGLE_PRESENTER_OFFER.key: False})
+        for s in world.sources
+    ]
+    [entry] = _list().presentable
+    assert entry.single_presenter_offered is False
 
 
 def test_a_stop_reads_no_notice_and_no_grant(world: World) -> None:

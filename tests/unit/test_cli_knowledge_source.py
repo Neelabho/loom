@@ -3182,7 +3182,7 @@ def test_a_kind_option_is_typed_as_loom_call_types_the_field(
             "later_option: not a kind option; known: archived, audience_attested, author_tags, "
             "board_rules, include_comments, listing_cadence_s, private_channels, "
             "private_repositories_attested, private_teams, private_teams_attested, "
-            "rolling_days, rolling_rederive, unshare_bound_s",
+            "rolling_days, rolling_rederive, single_presenter_offer, unshare_bound_s",
         ),
         ("rolling_rederive=no", "rolling_rederive: expected true or false, got 'no'"),
         ("rolling_days=ten", "rolling_days: expected a whole number, got 'ten'"),

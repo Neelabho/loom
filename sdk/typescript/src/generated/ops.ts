@@ -13867,8 +13867,10 @@ export interface KnowledgeSourceKindOptions {
   board_rules?: string[] | null;
   /** notion only: the longest, in seconds, a page unshared from the integration is still served, 900 to 604,800; one below the smallest its sync turns and rate budge */
   unshare_bound_s?: number | null;
-  /** notion, observed sources only: how often, in seconds, each presenter's own account is listed, 900 to 86,400; one below the smallest the source's rate budget hol */
+  /** notion, observed sources only: how often, in seconds, each presenter's own account is listed, 900 to 86,400, and at most half of knowledge_source_acl_stale_seco */
   listing_cadence_s?: number | null;
+  /** notion, observed sources only: whether presenters are offered the opt-in to storing the items only they open (single_presenter_opt_in on knowledge.source.presen */
+  single_presenter_offer?: boolean | null;
   /** linear team and workspace sources: keep an archived issue with status archived (keep, the default) or retire it (retire); null keeps the stored value. */
   archived?: "keep" | "retire" | null;
   /** linear, add only: copy private teams' issues for each team's members (members, the namespace's mirror) or for every reader of the namespace (namespace, which ne */
@@ -15780,16 +15782,18 @@ export interface KnowledgeSourcePresentable {
   presenter_state: "presenting" | "waiting" | "stopped" | "";
   /** The current notice's version, which a present echoes. */
   notice_version: number;
-  /** Your first listing since you presented: `in_progress` until it completes, `complete`, `failed` (the next one runs at the source's cadence), or '' when you hold  */
+  /** While you present, your first listing since you presented: `in_progress` until it completes, `complete`, or `failed` (the next one runs at the source's cadence) */
   first_listing_state?: "in_progress" | "complete" | "failed" | "";
-  /** When your last complete listing started (UTC): the items it held are readable to you while it is within the source's bound. Null before your first complete list */
+  /** When your last complete listing started (UTC): the source stores the items it held under your presenter set while it is within the source's bound. An observed s */
   readable_from?: string | null;
-  /** Items your last complete listing holds that the source stores for you. */
+  /** Items your last complete listing holds that the source stores, under your presenter set. */
   readable_count?: number;
   /** Items only you list that the source holds back unstored, because you did not opt in to storing them (single_presenter_opt_in). */
   held_back_count?: number;
   /** Whether you opted in to storing the items only you can open. */
   single_presenter_opt_in?: boolean;
+  /** Whether the source offers that opt-in (its single_presenter_offer kind option): while it does not, the items only one presenter opens are held back whatever you */
+  single_presenter_offered?: boolean;
 }
 
 export interface KnowledgeSourceCopyCounts {
@@ -16079,7 +16083,7 @@ export interface KnowledgeSourcePresenterSetOutput {
   presenter_state: "presenting" | "waiting" | "stopped" | "";
   /** The notice version your row records: the one you presented under. */
   notice_version: number;
-  /** When you presented (UTC). */
+  /** When you began presenting (UTC): a present made while you present or wait keeps it, and with it your place among those waiting. */
   consented_at: string; // date-time
   /** Whether this call wrote a row: false for a stop of a row already stopped. */
   changed: boolean;

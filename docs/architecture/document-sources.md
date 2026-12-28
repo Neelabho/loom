@@ -4620,29 +4620,36 @@ pass runs each sync interval and decides itself which presenters are due.
    them for the pass and leaves their row, so their last listing ages past the bound.
 3. **List.** The listing runs through the presenter's own connected account
    (`connected_accounts.presenter_access`), in an upstream draw scope keyed by their
-   connection (`upstream_draw.credential_ref(connection_id=...)`), so every request counts
-   against their own credential's budget. Up to `observed.LISTINGS_AT_ONCE` presenters
-   are listed at once, and none starts once the pass is out of time. The listing writes
-   its rows into `loom.knowledge_presenter_listing` a page at a time, under a new pass
-   id. Only once it completes does the presenter row's `complete_pass` move to that pass
-   id, with `last_complete_listing_at` set to the listing's start. A listing that fails,
-   or one that lists nothing where the last one listed items, sets `listing_failed_at`
-   and leaves the last complete listing standing until it ages past the bound. A first
+   connection (`upstream_draw.credential_ref(connection_id=...)`), so every request
+   counts against their own credential's budget. Each request reads the presenter row
+   again and is refused unless the person still presents, or waits, through that
+   connection, so a stop or a re-present through another account during the pass sends
+   no further request. Up to `observed.LISTINGS_AT_ONCE` presenters are listed at once,
+   and none starts once the pass is out of time. The listing writes its rows into
+   `loom.knowledge_presenter_listing` a page at a time, under a new pass id. Only once
+   it completes does the presenter row's `complete_pass` move to that pass id, with
+   `last_complete_listing_at` set to the listing's start. A listing that fails, or one
+   that lists nothing where the last one listed items, sets `listing_failed_at` and
+   leaves the last complete listing standing until it ages past the bound. A first
    listing that fails reads `failed`.
-4. **Store.** The pass reads the source's current listings (each presenting person's
-   `complete_pass`) back grouped by address in one statement
-   (`presenters.current_addresses`). Each address comes with its presenters, its latest
-   edit and the presenter who listed it first. An item is held back unstored when the
-   kind reports it private to one person, or when only one presenter lists it and the
-   kind cannot tell, unless every presenter who lists it opted in to storing the items
-   only they open (`observed.held_back`). Every other item's presenter set is interned in
-   `loom.knowledge_presenter_sets` before any copy names it. A stored copy at the listed
-   revision has its access list rewritten, with no embedding, only when its set changed.
-   A new revision is fetched once, through the presenter who listed it first (the next
-   one whose account opens when theirs does not), and written as the kind's sync writes
-   it.
+4. **Store.** The pass streams the source's current listings (each presenting person's
+   `complete_pass`) back grouped by address in one read
+   (`presenters.current_addresses`), each presenter set held once in memory however many
+   addresses share it. Each address comes with its presenters, its latest edit and the
+   presenter who listed it first. An item is held back unstored when the kind reports it
+   private to one person, or when only one presenter lists it and the kind cannot tell,
+   unless every presenter who lists it opted in to storing the items only they open
+   (`observed.held_back`) while the source offers that opt-in (the
+   `single_presenter_offer` kind option, default on). Every other item's presenter set
+   is interned in `loom.knowledge_presenter_sets` before any copy names it. A stored
+   copy at the listed revision has its access list rewritten, with no embedding, only
+   when its set changed. A new revision is fetched once, through the presenter who
+   listed it first (the next one whose account opens when theirs does not), and written
+   as the kind's sync writes it.
 5. **Retire.** A stored copy whose item no current listing holds, or holds only held
-   back, is retired. A pass whose current listings hold no item retires nothing.
+   back, is retired, so once nobody presents every copy is retired. A listing that
+   omits every item the presenter last listed fails (step 3) and moves no current
+   listing, so an upstream outage retires nothing.
 
 For a kind whose listing is a complete enumeration (its `person_listing` proof), an item
 missing from a complete listing leaves that presenter's set at the next pass. For any
@@ -4650,19 +4657,23 @@ other kind, an item the presenter's last complete listing held and the new one l
 looked up through their account and stays in their listing while the lookup opens it. A
 lookup that fails fails the listing.
 
-A copy's access list names only its presenter set: `{"presenters": "<set id>",
-"unread": false}`, the set id being the first 32 hex characters of the SHA-256 of the
-sorted, distinct members as a JSON array (`observed.presenter_set_id`). Its readers are
-the set's members whose own presenter row is `presenting` with a complete listing
-within the bound (`knowledge_source_acl_stale_seconds`, `observed.fresh`). A list that
-names a set and anything else, a set id that does not parse, and a set whose row does
-not load all admit nobody. A pass writes the presenter rows under the namespace's
-sources lease, and each row only where its version is still the one the pass read, so a
-present or a stop made during the pass keeps its own row.
+A copy's access list names only its presenter set:
+`{"presenters": "<set id>", "unread": false}`, the set id being the first 32 hex
+characters of the SHA-256 of the sorted, distinct members as a JSON array
+(`observed.presenter_set_id`). The access check admits
+nobody by a presenter set in this build, so a copy is stored and kept current but
+answers no read; a set's readers are to be its members whose own presenter row is
+`presenting` with a complete listing within the bound
+(`knowledge_source_acl_stale_seconds`, `observed.fresh`). A list that names a set and
+anything else, and a set id that does not parse, read as unread. A pass writes the
+presenter rows under the namespace's sources lease, and each row only where its version
+is still the one the pass read, so a present or a stop made during the pass keeps its
+own row.
 
 The cadence is the source's `listing_cadence_s` kind option (default 1,800 s), used
 within a sync interval (`knowledge_source_sync_interval_seconds`) and half the bound. An
-add or update with a cadence above half the bound is refused 422 `kind_options`. One
+add or update with a cadence above half the bound is refused 422 `BAD_CONFIG`
+(`kind_options`), as is either option on a source of any other access. One
 below the smallest cadence the source's rate meets for every presenter and waiting
 person is refused 422 `cadence_unmeetable`, naming that smallest cadence
 (`observed_listing.cadence_check`). The estimate counts the largest listing, or the
@@ -4670,16 +4681,18 @@ stored items, at the kind's page size. Each presenter's listing may use half the
 credential's rate (`observed.LISTING_RATE_SHARE`), and every listing, up to
 `observed.LISTINGS_AT_ONCE` at a time, must fit within one cadence.
 
-`loom.knowledge_presenter_listing` (`MergeTree`, ordered by org, source, presenter, pass
-and address) holds one row per item per listing, with the presenter in `user_id`. A row
-expires after 14 days. Removing the source deletes its rows with its presenter rows, and
+`loom.knowledge_presenter_listing` (`MergeTree`, partitioned by day of `listed_at` and
+ordered by org, source, presenter, pass and address) holds one row per item per listing,
+with the presenter in `user_id`. A row expires after 14 days, a whole day's part at a
+time. Removing the source deletes its rows with its presenter rows, and
 a user erasure deletes every row that names the user
 (`knowledge_presenter_listing.delete`). `loom.knowledge_presenter_sets`
 (`ReplacingMergeTree`, ordered by org, mirror and set id) is content-addressed: a pass
-that needs a new set writes a new row and leaves the old one. A user erasure deletes
-every set row that names the user (`knowledge_presenter_sets.delete`), so a copy still
-naming that set admits nobody until the next pass writes its set without them. A
-namespace erasure deletes the namespace's listing rows and its mirror's sets.
+that needs a new set writes a new row and leaves the old one. The sets belong to the
+mirror and hold person subjects, no content, so removing a source leaves them. A user
+erasure deletes every set row that names the user (`knowledge_presenter_sets.delete`),
+and the next pass writes each item's set without them. A namespace erasure deletes the
+namespace's listing rows and its mirror's sets.
 
 ### Threat model
 

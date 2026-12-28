@@ -9,8 +9,9 @@ the presenter's pointer, or retires what they listed; an item stored twice, fetc
 through someone who did not list it, or named by a set that was not interned first; a
 copy whose set did not change rewritten, or one whose set changed fetched again; an item
 one person opens stored without their opt-in; an item a non-enumerating listing dropped
-removed while a lookup still opens it; a pass whose listings hold nothing that retires
-everything; a pass that writes over a present or stop made since it read the row; a
+removed while a lookup still opens it; a copy kept once nobody presents; a stop raised
+inside a listing that reaches the pass wrapped, or after which it still writes; an item
+one person opens stored by their opt-in while the source does not offer it; a pass that writes over a present or stop made since it read the row; a
 waiting presenter admitted past what the rate lists, or out of the order they presented;
 a request drawn on a budget other than the presenter's own connection's; a cadence the
 rate cannot meet, or one past half the listing bound, taken.
@@ -38,9 +39,10 @@ from server.knowledge.app import source_sync as sync
 from server.knowledge.app import source_sync_mirror as mirror_turn
 from server.knowledge.domain import access_list, observed
 from server.knowledge.domain import sources as domain
-from server.knowledge.domain.kinds import ListedItem, NativeDocument
+from server.knowledge.domain.kinds import ListedItem, NativeDocument, notion
 from server.knowledge.store import presenters as store
 from server.settings import settings
+from server.workers import pass_context
 
 ORG = "acme"
 SID = "5d1b7c1e-8f0a-4d63-9a51-0d1f2b3c4d5e"
@@ -193,12 +195,16 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     async def _write_listing(rows: list[store.ListingRow], **_: Any) -> None:
         w.listing.extend(rows)
 
-    async def _current(
-        org: str, source_id: str, current: Mapping[str, str], *, after: str = "", limit: int
-    ) -> list[observed.ListedAddress]:
-        held = [r for r in w.listing if current.get(r.presenter) == r.pass_id and r.address > after]
+    async def _current(org: str, source_id: str, **_: Any) -> list[observed.ListedAddress]:
+        # Each presenting person's `complete_pass`, read with the rows the pass wrote.
+        current = {
+            r.person: r.complete_pass
+            for r in w.rows.values()
+            if r.state == observed.PresenterState.PRESENTING and r.complete_pass
+        }
+        held = [r for r in w.listing if current.get(r.presenter) == r.pass_id]
         out = []
-        for address in sorted({r.address for r in held})[:limit]:
+        for address in sorted({r.address for r in held}):
             rows = [r for r in held if r.address == address]
             edits = [r.edited_at for r in rows if r.edited_at is not None]
             out.append(
@@ -473,12 +479,71 @@ def test_a_listing_of_nothing_where_the_last_one_listed_items_is_a_failure(
     assert world.retired_with == [{f"{1:032x}": domain.mirror_uri(_page(1), SID)}]
 
 
-def test_a_pass_whose_listings_hold_nothing_retires_nothing(world: World) -> None:
-    world.rows = {A: _row(A)}
+def test_once_nobody_presents_every_copy_is_retired(world: World) -> None:
+    world.rows = {A: _complete(A, "old-a", timedelta(hours=1), state="stopped")}
+    world.listing = [store.ListingRow(ORG, "support", SID, A, "old-a", _page(1), EDITED, EDITED)]
     world.copies = [_copy(1)]
-    world.kind.opens = {A: []}
     _pass(world)
-    assert world.rows[A].complete_pass and world.retired_with == []
+    # A stopped presenter's listing is no current listing: nothing holds page 1.
+    assert world.kind.calls == [] and world.retired_with == [{}]
+    # A first listing that holds nothing leaves no current listing holding an item either.
+    world.rows = {B: _row(B)}
+    world.kind.opens = {B: []}
+    world.retired_with = []
+    _pass(world)
+    assert world.rows[B].complete_pass and world.retired_with == [{}]
+
+
+def test_a_stop_during_a_listing_reaches_the_pass_as_a_stop(world: World) -> None:
+    """A stop is a BaseException; the pass sees it bare, as the supervisor catches it,
+    never wrapped in an exception group, and writes and retires nothing after it."""
+    world.rows = {A: _row(A), B: _row(B)}
+    world.copies = [_copy(1)]
+    listed = world.kind._items
+
+    async def _items(person: str) -> AsyncIterator[ListedItem]:
+        if person == B:
+            raise pass_context.PassStopped()
+        async for item in listed(person):
+            yield item
+
+    world.kind._items = _items  # type: ignore[method-assign]
+    with pytest.raises(pass_context.PassStopped):
+        _pass(world)
+    assert world.rows[A].complete_pass == "" and world.retired_with == []
+
+
+def test_without_the_offer_an_item_one_presenter_opens_is_held_back_despite_the_opt_in(
+    world: World,
+) -> None:
+    world.rows = {A: _row(A, single_presenter_opt_in=True)}
+    world.kind.opens = {A: [ListedItem(_page(1), EDITED)]}
+    off = dataclasses.replace(WIKI, kind_options={notion.SINGLE_PRESENTER_OFFER.key: False})
+    result = sync.TurnResult()
+    result.full = True
+    started = time.monotonic()
+    run = sync.Pass(budget=PassBudget(started, started + 600), left=1000)
+    asyncio.run(listing.run_pass(off, run, result))
+    assert world.events == []
+    assert (world.rows[A].readable_count, world.rows[A].held_back_count) == (0, 1)
+
+
+def test_a_presenter_listed_by_the_store_but_not_read_by_the_pass_took_no_opt_in(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A person who presented since the pass read the rows can hold a current listing
+    already (presenting again through the same connection keeps it): their item is held
+    back, and the pass does not fail on the row it never read."""
+    world.rows = {A: _complete(A, "old-a", timedelta(minutes=5), single_presenter_opt_in=True)}
+    world.listing = [store.ListingRow(ORG, "support", SID, A, "old-a", _page(1), EDITED, EDITED)]
+    read = store.source_rows
+
+    async def _without_a(org: str, source_id: str, **kw: Any) -> list[store.PresenterRow]:
+        return [r for r in await read(org, source_id, **kw) if r.person != A]
+
+    monkeypatch.setattr(store, "source_rows", _without_a)
+    _pass(world)
+    assert world.events == [] and world.retired_with == [{}]
 
 
 def test_a_dropped_item_stays_while_a_lookup_opens_it(world: World) -> None:

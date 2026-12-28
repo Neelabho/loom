@@ -76,6 +76,7 @@ from server.knowledge.domain.kinds.base import (
     capabilities,
     exposure_of,
     last_complete,
+    parse_bool,
 )
 from server.knowledge.domain.source_contract import FRESHNESS_TARGET_S, Terms
 from server.knowledge.domain.sources import (
@@ -142,6 +143,16 @@ LISTING_CADENCE = OptionSpec(
     expects=f"a whole number of seconds, {LISTING_CADENCE_MIN_S:,} to {LISTING_CADENCE_MAX_S:,}",
     for_access=frozenset({OBSERVED_ACCESS}),
 )
+# Whether an observed source offers its presenters the opt-in to storing the items only
+# they open: while it does not, such an item is held back whatever a presenter chose.
+# Taken, and answered, only by an observed source.
+SINGLE_PRESENTER_OFFER = OptionSpec(
+    key="single_presenter_offer",
+    default=True,
+    parse=parse_bool,
+    expects="true or false",
+    for_access=frozenset({OBSERVED_ACCESS}),
+)
 
 
 def permission_paths(src: KnowledgeSource, *, mirrors_on: bool) -> tuple[PathOffer, ...]:
@@ -167,7 +178,7 @@ SPEC = KindSpec(
     item_types=tuple(ITEM_FIELDS["notion"]),
     # '' for a copy written before pages carried a turn map.
     document_item_types=frozenset({"", "other_document", "meeting_transcript"}),
-    options=(AUTHOR_TAGS, UNSHARE_BOUND, LISTING_CADENCE),
+    options=(AUTHOR_TAGS, UNSHARE_BOUND, LISTING_CADENCE, SINGLE_PRESENTER_OFFER),
     author_tags_default=frozenset(),
     ceiling=Terms("allowed"),
     capabilities=capabilities(
@@ -1071,6 +1082,7 @@ __all__ = [
     "QUEUE",
     "RETRY",
     "SETTLED",
+    "SINGLE_PRESENTER_OFFER",
     "SPEC",
     "STATE_TAG",
     "TRAVERSAL",

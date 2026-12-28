@@ -6,7 +6,9 @@
 -- names, so a complete listing replaces the last one by moving that pointer, with no
 -- mutation; the rows of older or failed listings wait for the TTL. The TTL is a literal,
 -- twice the most a permission bound may be (604,800 s), since a TTL cannot read a
--- setting: raising the bound never expires a listing it still trusts. `namespace` is the
+-- setting: raising the bound never expires a listing it still trusts. A partition holds
+-- one day's listings, so a whole day's part drops once its rows expire, however often
+-- the source is listed after it. `namespace` is the
 -- source's, so its namespace's erasure deletes the rows, and `presenter`, which
 -- `user_id` repeats, the person's login handle. Upstream addresses and edit times, no
 -- content. A user erasure deletes the person's rows
@@ -27,6 +29,7 @@ CREATE TABLE IF NOT EXISTS loom.knowledge_presenter_listing
     `listed_at` DateTime64(3, 'UTC')
 )
 ENGINE = MergeTree
+PARTITION BY toYYYYMMDD(listed_at)
 ORDER BY (org, source_id, presenter, pass_id, address)
 TTL toDateTime(listed_at) + INTERVAL 1209600 SECOND
 SETTINGS non_replicated_deduplication_window = 1000, ttl_only_drop_parts = 1;

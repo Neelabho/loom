@@ -249,13 +249,13 @@ _DATASETS = frozenset({"loom.datasets", "loom.dataset_rows", "pg:loom.knowledge_
 # A document's removal takes its published datasets with it.
 _DOCUMENT_REMOVAL = _DOCUMENTS | _DATASETS
 # A source's removal takes its copies, its registry rows, its listings and, for an
-# observed source, who presented to it.
+# observed source, who presented to it and what their accounts listed; its presenter
+# sets stay with the mirror.
 _SOURCES = _DOCUMENT_REMOVAL | {
     "loom.knowledge_sources",
     "loom.knowledge_source_listings",
     "loom.knowledge_source_presenters",
     "loom.knowledge_presenter_listing",
-    "loom.knowledge_presenter_sets",
 }
 _EVERY = frozenset({ALL})
 # Each vector class's graph index table and its staging table, and its state table.

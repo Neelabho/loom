@@ -11,18 +11,21 @@ counts the people who present to one source (`joined_count`); each decides what 
 may do or read, so they run as decision reads with sequential consistency, which finds a
 row a write committed a moment ago on another replica. A listing is written a page at a
 time under its pass id (`listing_row`, `write_listing`); the source's current listings,
-one pass id per presenter, are read back grouped by address (`current_addresses`), and
-the addresses one listing held that a later one did not (`dropped_addresses`). A source's
-rows leave with it (`delete_of_source`)."""
+the `complete_pass` of each presenting row, are read back whole, grouped by address, off
+one streamed response (`current_addresses`), and the addresses one listing held that a
+later one did not (`dropped_addresses`). A source's presenter and listing rows leave with
+it (`delete_of_source`); its presenter sets stay with the mirror, whose other observed
+sources may name them."""
 
 from __future__ import annotations
 
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 from server.core.ch import decision_reads, own_write_reads, query_tag
+from server.core.ch_stream import stream_rows
 from server.core.ch_writes import committed_insert_settings
 from server.core.datetimes import as_aware_utc
 from server.core.repo_base import _CHClient, _default_client
@@ -235,52 +238,50 @@ async def write_listing(rows: Sequence[ListingRow], *, ch: _CHClient | None = No
     )
 
 
-def _passes(current: Mapping[str, str]) -> list[tuple[str, str]]:
-    """The (presenter, pass id) pairs of `current`, sorted: one bound parameter."""
-    return sorted(current.items())
+_EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
+# Each presenting person's current listing: the pass id their row names, on the presenter
+# table's sort key, so no list of pass ids travels with the statement.
+_CURRENT_PASSES: Final = (
+    f"SELECT person, complete_pass FROM {TABLE} FINAL WHERE org = {{org:String}} "
+    "AND source_id = {id:String} AND state = {presenting:String} AND complete_pass != ''"
+)
 
 
 async def current_addresses(
-    org: str,
-    source_id: str,
-    current: Mapping[str, str],
-    *,
-    after: str = "",
-    limit: int,
-    ch: _CHClient | None = None,
+    org: str, source_id: str, *, ch: _CHClient | None = None
 ) -> list[ListedAddress]:
-    """The next `limit` addresses after `after`, in address order, that one of the
-    source's `current` listings (presenter -> the pass id of their current listing)
-    holds: each with the presenters whose listing holds it, sorted, its latest edit and
-    the presenter who listed it first. One statement groups the listings' rows by
-    address, so no presenter's rows are read apart. None of `current` reads nothing."""
-    if not current:
-        return []
-    with query_tag("knowledge.presenters.listed"), decision_reads():
-        found = await (ch or _default_client()).query_all(
+    """Every address the source's current listings hold, in address order, each with the
+    presenters whose listing holds it, sorted, its latest edit and the presenter who
+    listed it first. A presenter's current listing is the `complete_pass` of their row
+    while they present, read in the same statement with sequential consistency, so the
+    pointers a pass just moved count. One statement groups those rows by address, read
+    on the listing table's sort key and once, off one streamed response, never paged;
+    an equal presenter list is held once however many items share it."""
+    lists: dict[tuple[str, ...], tuple[str, ...]] = {}
+    found: list[ListedAddress] = []
+    with query_tag("knowledge.presenters.listed"), decision_reads(), own_write_reads():
+        rows = stream_rows(
+            ch or _default_client(),
             "SELECT address, arraySort(groupUniqArray(presenter)) AS presenters, "
-            "max(edited_at) AS edited_at, argMin(presenter, listed_at) AS first "
+            "toUnixTimestamp64Milli(max(edited_at)) AS edited_ms, "
+            "argMin(presenter, listed_at) AS first "
             f"FROM {LISTING_TABLE} WHERE org = {{org:String}} AND source_id = {{id:String}} "
-            "AND (presenter, pass_id) IN {passes:Array(Tuple(String, String))} "
-            "AND address > {after:String} "
-            "GROUP BY address ORDER BY address LIMIT {limit:UInt32}",
-            params={
-                "org": org,
-                "id": source_id,
-                "passes": _passes(current),
-                "after": after,
-                "limit": limit,
-            },
+            f"AND (presenter, pass_id) IN ({_CURRENT_PASSES}) "
+            "GROUP BY address ORDER BY address",
+            {"org": org, "id": source_id, "presenting": str(PresenterState.PRESENTING)},
         )
-    return [
-        ListedAddress(
-            address=str(r["address"]),
-            presenters=tuple(str(p) for p in r["presenters"]),
-            edited_at=as_aware_utc(r["edited_at"]),
-            first=str(r["first"]),
-        )
-        for r in found
-    ]
+        async for r in rows:
+            members = tuple(str(p) for p in r["presenters"])
+            ms = r["edited_ms"]
+            found.append(
+                ListedAddress(
+                    address=str(r["address"]),
+                    presenters=lists.setdefault(members, members),
+                    edited_at=None if ms is None else _EPOCH + timedelta(milliseconds=int(ms)),
+                    first=str(r["first"]),
+                )
+            )
+    return found
 
 
 async def dropped_addresses(
@@ -296,8 +297,9 @@ async def dropped_addresses(
 ) -> list[str]:
     """The next `limit` addresses after `after`, in order, that the presenter's listing
     `before` held and their listing `now` does not: what a lookup decides for a kind
-    whose listing is not a complete enumeration."""
-    with query_tag("knowledge.presenters.dropped"), decision_reads():
+    whose listing is not a complete enumeration. Read with sequential consistency: the
+    pass wrote listing `now` a moment ago."""
+    with query_tag("knowledge.presenters.dropped"), decision_reads(), own_write_reads():
         found = await (ch or _default_client()).query_all(
             f"SELECT address FROM {LISTING_TABLE} WHERE org = {{org:String}} "
             "AND source_id = {id:String} AND presenter = {presenter:String} "
@@ -366,7 +368,9 @@ async def delete_of_source(org: str, source_id: str, *, ch: _CHClient | None = N
     """Delete every version of the source's presenter rows and every listing of it: who
     presented to it, their connection ids, listing times and what each listing held
     leave with the source. A lightweight delete on each sort key's prefix, applied on
-    every replica before this returns."""
+    every replica before this returns. The presenter sets stay: they are keyed by the
+    mirror, whose other observed sources' copies may name them, and a person's or the
+    mirror namespace's erasure deletes them."""
     client = ch or _default_client()
     for table in (TABLE, LISTING_TABLE):
         await client.execute(

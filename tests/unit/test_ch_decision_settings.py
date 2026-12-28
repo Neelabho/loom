@@ -2277,6 +2277,30 @@ FUNNELS: dict[str, Callable[[_SettingsRecorder], Awaitable[Any]]] = {
         besides="ada",
         ch=c,  # type: ignore[arg-type]
     ),
+    # What an observed source's listing pass decides on: who presents and through which
+    # listing, the addresses the listings it just completed hold, those a new listing
+    # dropped, and the presenter sets already interned.
+    "presenter source rows": lambda c: presenter_store.source_rows("acme", "src-1", ch=c),  # type: ignore[arg-type]
+    "presenter current addresses": lambda c: presenter_store.current_addresses(
+        "acme",
+        "src-1",
+        ch=c,  # type: ignore[arg-type]
+    ),
+    "presenter dropped addresses": lambda c: presenter_store.dropped_addresses(
+        "acme",
+        "src-1",
+        "ada",
+        before="p1",
+        now="p2",
+        limit=10,
+        ch=c,  # type: ignore[arg-type]
+    ),
+    "presenter known sets": lambda c: presenter_store.known_sets(
+        "acme",
+        "acl-mirror",
+        ["f" * 32],
+        ch=c,  # type: ignore[arg-type]
+    ),
     # The shared proven-query records a user erasure purges by their writer.
     "proven query rows": lambda c: steps_proven.proven_query_rows(
         "acme",

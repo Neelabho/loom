@@ -2313,7 +2313,7 @@ Present your own connected account to an observed source, or stop presenting.
 | `namespace` | `str` | The collection the source is registered in. |
 | `presenter_state` | `Literal['presenting', 'waiting', 'stopped', '']` | Your presenter state on the source now: `presenting` after a present, `waiting` after one the source cannot yet list at its cadence, `stopped` after a stop. |
 | `notice_version` | `int` | The notice version your row records: the one you presented under. |
-| `consented_at` | `datetime` | When you presented (UTC). |
+| `consented_at` | `datetime` | When you began presenting (UTC): a present made while you present or wait keeps it, and with it your place among those waiting. |
 | `changed` | `bool` | Whether this call wrote a row: false for a stop of a row already stopped. |
 
 ## `knowledge.source.push_configure`

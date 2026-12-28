@@ -187,15 +187,14 @@ async def handle_knowledge_source_presenter_set(
                 reason="limit_reached",
                 setting="knowledge_observed_presenters_max",
             )
-        row = _presented(src, person, connection, input, prior)
         if prior is not None and held:
-            state = prior.state  # presenting again keeps their place
+            state = prior.state  # presenting again keeps their state and their place
         else:
             # Imported here: the listing pass imports this module.
             from server.knowledge.app import observed_listing
 
             state = (await observed_listing.join_state(src, person)).value
-        row = dataclasses.replace(row, state=state)
+        row = _presented(src, person, connection, input, prior, state=state)
         await store.write([row])
     return _answer(row, changed=True)
 
@@ -206,30 +205,36 @@ def _presented(
     connection: str,
     input: KnowledgeSourcePresenterSetInput,
     prior: store.PresenterRow | None,
+    *,
+    state: str,
 ) -> store.PresenterRow:
-    """The row a present writes. A presenter who presents again through the same
-    connection keeps their listing; any other present starts with none."""
+    """The row a present writes, in `state`. A presenter who presents again while they
+    present or wait keeps the time they began, which orders those waiting, so their place
+    too; through the same connection they keep their listing. Any other present starts
+    now, with none."""
+    held = prior if prior is not None and observed.joined(prior.state) else None
     row = store.presenter_row(
         src.org,
         src.namespace,
         src.source_id,
         person,
         connection_id=connection,
-        consented_at=utc_now(),
+        consented_at=held.consented_at if held is not None else utc_now(),
         notice_version=observed.NOTICE_VERSION,
         version=_version(prior),
+        state=state,
         single_presenter_opt_in=input.single_presenter_opt_in,
         opt_in_spaces=input.opt_in_spaces,
     )
-    if prior is not None and observed.joined(prior.state) and prior.connection_id == connection:
+    if held is not None and held.connection_id == connection:
         row = dataclasses.replace(
             row,
-            first_listing_state=prior.first_listing_state,
-            complete_pass=prior.complete_pass,
-            last_complete_listing_at=prior.last_complete_listing_at,
-            listing_failed_at=prior.listing_failed_at,
-            readable_count=prior.readable_count,
-            held_back_count=prior.held_back_count,
+            first_listing_state=held.first_listing_state,
+            complete_pass=held.complete_pass,
+            last_complete_listing_at=held.last_complete_listing_at,
+            listing_failed_at=held.listing_failed_at,
+            readable_count=held.readable_count,
+            held_back_count=held.held_back_count,
         )
     return row
 
@@ -349,15 +354,18 @@ def _presentable(
         namespace=src.namespace,
         presenter_state=_state_name(row.state if row else ""),
         notice_version=observed.NOTICE_VERSION,
+        single_presenter_offered=observed.single_presenter_offered(src),
     )
     if row is None:
         return entry
+    entry.single_presenter_opt_in = row.single_presenter_opt_in
+    if row.state != observed.PresenterState.PRESENTING:
+        return entry  # a waiting or stopped row has no listing to show
     entry.first_listing_state = cast(
         FirstListingStateName,
         row.first_listing_state if row.first_listing_state in observed.FirstListingState else "",
     )
-    entry.single_presenter_opt_in = row.single_presenter_opt_in
-    if row.state == observed.PresenterState.PRESENTING and row.complete_pass:
+    if row.complete_pass:
         entry.readable_from = row.last_complete_listing_at
         entry.readable_count = row.readable_count
         entry.held_back_count = row.held_back_count

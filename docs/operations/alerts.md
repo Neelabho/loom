@@ -2607,12 +2607,14 @@ Causes and remedies:
 
 For an hour, more than a fifth of one observed source's presenting people held no complete
 listing within `LOOM_KNOWLEDGE_SOURCE_ACL_STALE_SECONDS`
-([observed access](../architecture/document-sources.md#observed-access)). An item of an
-observed source is read only by its presenters whose own last complete listing is within
-that bound, so those presenters read none of its items until their next complete listing.
+([observed access](../architecture/document-sources.md#observed-access)). A presenter
+counts as a reader of an observed item only while their own last complete listing is
+within that bound, so those presenters count for none of its items until their next
+complete listing; the copies answer no read in this build.
 The sync pass publishes `loom.knowledge.observed_stale`, by kind, the largest such share
 among the sources whose turns run in that process; the label names the kind alone, never a
-source, an org or a person.
+source, an org or a person. A source whose turns stop running publishes no share, so this
+alert does not fire for it: [LoomSourceSyncBehind](#loomsourcesyncbehind) does.
 
 First step: `loom knowledge source inspect`, as an administrator of the source's namespace,
 answers `observed` with its `presenters`, `stale`, `waiting` and `in_progress` counts, its
@@ -2628,9 +2630,6 @@ Causes and remedies:
 - The cadence is too slow for the bound: a source lists each presenter at most every
   `cadence_s`, at most half of `LOOM_KNOWLEDGE_SOURCE_ACL_STALE_SECONDS` and at least
   `LOOM_KNOWLEDGE_SOURCE_SYNC_INTERVAL_SECONDS`. Lower `kind_options.listing_cadence_s`.
-- The passes do not reach the source: observed sources run in the mirrored sources' share
-  of each pass, on the process that holds the deployment lease. See
-  [LoomSourceSyncBehind](#loomsourcesyncbehind).
 - Many first listings at once: presenters wait for their first complete listing
   (`in_progress`) after a source was added; the share falls as those listings complete.
 

@@ -835,6 +835,7 @@ SETTLED_BY_CALL = frozenset(
         "document_draft",
         "question",
         "labelled_output",
+        "observed_waiting",
     }
 )
 

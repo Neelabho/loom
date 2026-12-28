@@ -2772,10 +2772,20 @@ class KnowledgeSourceKindOptions(ClosedModel):
         le=LISTING_CADENCE_MAX_S,
         description="notion, observed sources only: how often, in seconds, each "
         "presenter's own account is listed, "
-        f"{LISTING_CADENCE_MIN_S:,} to {LISTING_CADENCE_MAX_S:,}; one below the smallest the "
-        "source's rate budget holds for its presenters and items, or the sync interval, is "
-        "refused (reason cadence_unmeetable, naming it in smallest_s). "
+        f"{LISTING_CADENCE_MIN_S:,} to {LISTING_CADENCE_MAX_S:,}, and at most half of "
+        "knowledge_source_acl_stale_seconds, so each presenter is listed again before "
+        "their last listing stops admitting them: one above that half "
+        "is refused BAD_CONFIG (reason kind_options), and one below the smallest the "
+        "source's rate budget holds for its presenters and items, or the sync interval, "
+        "422 (reason cadence_unmeetable, naming it in smallest_s). "
         f"Default {LISTING_CADENCE.default:,}; null keeps the stored value on update.",
+    )
+    single_presenter_offer: bool | None = Field(
+        default=None,
+        description="notion, observed sources only: whether presenters are offered the "
+        "opt-in to storing the items only they open (single_presenter_opt_in on "
+        "knowledge.source.presenter_set); false holds every such item back unstored, "
+        "whatever a presenter chose. Default true; null keeps the stored value on update.",
     )
     archived: Literal["keep", "retire"] | None = Field(
         default=None,

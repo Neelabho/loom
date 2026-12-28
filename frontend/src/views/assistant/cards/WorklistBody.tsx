@@ -297,6 +297,18 @@ const KINDS: Record<string, KindSpec> = {
     }),
     stateWords: () => WAITING_FOR_REVIEW,
   },
+  // An observed source whose rate cannot list everyone who presented to it at its cadence:
+  // the Library's document sources, where an admin raises the source's listing cadence.
+  observed_waiting: {
+    label: "People waiting on observed sources",
+    link: (e) => ({
+      view: "knowledge",
+      query: { sources: "open" },
+      name: `Open Document sources to change the listing cadence of ${e.target_key}`,
+    }),
+    stateWords: () => "Waiting to be listed",
+    fact: (e) => `source ${e.target_key}`,
+  },
   proposal: { label: "Proposals", opens: "proposal" },
   // A question an agent asked a person: the Tasks page at it, in its inbox, where a writer
   // answers it.

@@ -20,14 +20,19 @@ export interface PresentableSource {
   presenter_state: PresenterState;
   /** The current notice's version, which a present echoes. */
   notice_version: number;
+  /** Your first listing since you presented, while you present; '' while you wait. */
   first_listing_state?: FirstListingState;
-  /** When your last complete listing started: its items are readable to you from then. */
+  /** When your last complete listing started. Its items are stored under your presenter
+   *  set; an observed source's copies answer no read in this build. */
   readable_from?: string | null;
-  /** Items your last complete listing holds that the source stores for you. */
+  /** Items your last complete listing holds that the source stores. */
   readable_count?: number;
-  /** Items only you list, held back unstored because you did not opt in. */
+  /** Items only you list, held back unstored because you did not opt in, or because the
+   *  source does not offer the opt-in. */
   held_back_count?: number;
   single_presenter_opt_in?: boolean;
+  /** Whether the source offers the opt-in to storing the items only you open. */
+  single_presenter_offered?: boolean;
 }
 
 export interface PresentableList {

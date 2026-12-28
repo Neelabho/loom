@@ -290,8 +290,17 @@ async def _listing(ch: RecordingCH, _c: dict[str, Any]) -> None:
         ORG, NS, _SOURCE, "reader@example.com", "pass-1", "https://example.com/p", _DATED, _DATED
     )
     await presenters.write_listing([listed], ch=ch)
-    current = {"reader@example.com": "pass-1"}
-    await presenters.current_addresses(ORG, _SOURCE, current, after="", limit=10, ch=ch)
+
+    # Capture the current listings' statement at its stream adapter; the recorder has no
+    # raw_stream.
+    async def capture(
+        _client: Any, sql: str, params: dict[str, Any], **_: Any
+    ) -> AsyncIterator[dict[str, Any]]:
+        for row in await ch.query_all(sql, params):
+            yield row
+
+    with patch.object(presenters, "stream_rows", capture):
+        await presenters.current_addresses(ORG, _SOURCE, ch=ch)
     await presenters.dropped_addresses(
         ORG, _SOURCE, "reader@example.com", before="pass-0", now="pass-1", limit=10, ch=ch
     )

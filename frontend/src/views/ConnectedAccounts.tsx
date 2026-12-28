@@ -285,16 +285,19 @@ function OwnConnections({ org, subject }: { org: string; subject: string }) {
 }
 
 /** Your listing's progress on an observed source: the first listing while it runs or after
- *  it failed, then when your items became readable and how many are stored or held back. */
+ *  it failed, then when your last complete listing started and how many of its items are
+ *  stored or held back. */
 function presenterProgress(row: PresentableSource): string {
   if (row.presenter_state !== "presenting") return "";
   if (row.readable_from) {
     const held = row.held_back_count ?? 0;
-    const parts = [
-      `Readable from ${utcTime(row.readable_from, { day: true })} UTC`,
-      `${row.readable_count ?? 0} readable`,
-    ];
-    if (held > 0) parts.push(`${held} held back: only you can open them, and you did not opt in to storing them`);
+    const parts = [`Listed ${utcTime(row.readable_from, { day: true })} UTC`, `${row.readable_count ?? 0} stored`];
+    if (held > 0)
+      parts.push(
+        row.single_presenter_offered === false
+          ? `${held} held back: only you can open them, and this source stores none of those`
+          : `${held} held back: only you can open them, and you did not opt in to storing them`,
+      );
     return parts.join(" · ");
   }
   if (row.first_listing_state === "failed")

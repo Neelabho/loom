@@ -14890,6 +14890,7 @@ type KnowledgeSourceKindOptions struct {
 	BoardRules                  Optional[[]string]                     `json:"board_rules,omitempty"`
 	UnshareBoundS               Optional[int64]                        `json:"unshare_bound_s,omitempty"`
 	ListingCadenceS             Optional[int64]                        `json:"listing_cadence_s,omitempty"`
+	SinglePresenterOffer        Optional[bool]                         `json:"single_presenter_offer,omitempty"`
 	Archived                    Optional[string]                       `json:"archived,omitempty"`
 	PrivateTeams                Optional[KnowledgeSourcePrivateAccess] `json:"private_teams,omitempty"`
 	PrivateTeamsAttested        Optional[bool]                         `json:"private_teams_attested,omitempty"`
@@ -15129,17 +15130,18 @@ type KnowledgeSourcePass struct {
 
 // KnowledgeSourcePresentable is a model used by Loom operations.
 type KnowledgeSourcePresentable struct {
-	ID                   string           `json:"id"`
-	Name                 string           `json:"name"`
-	Kind                 string           `json:"kind"`
-	Namespace            string           `json:"namespace"`
-	PresenterState       string           `json:"presenter_state"`
-	NoticeVersion        int64            `json:"notice_version"`
-	FirstListingState    *string          `json:"first_listing_state,omitempty"`
-	ReadableFrom         Optional[string] `json:"readable_from,omitempty"`
-	ReadableCount        *int64           `json:"readable_count,omitempty"`
-	HeldBackCount        *int64           `json:"held_back_count,omitempty"`
-	SinglePresenterOptIn *bool            `json:"single_presenter_opt_in,omitempty"`
+	ID                     string           `json:"id"`
+	Name                   string           `json:"name"`
+	Kind                   string           `json:"kind"`
+	Namespace              string           `json:"namespace"`
+	PresenterState         string           `json:"presenter_state"`
+	NoticeVersion          int64            `json:"notice_version"`
+	FirstListingState      *string          `json:"first_listing_state,omitempty"`
+	ReadableFrom           Optional[string] `json:"readable_from,omitempty"`
+	ReadableCount          *int64           `json:"readable_count,omitempty"`
+	HeldBackCount          *int64           `json:"held_back_count,omitempty"`
+	SinglePresenterOptIn   *bool            `json:"single_presenter_opt_in,omitempty"`
+	SinglePresenterOffered *bool            `json:"single_presenter_offered,omitempty"`
 }
 
 // KnowledgeSourcePresenterSetInput is the request to knowledge.source.presenter_set.
