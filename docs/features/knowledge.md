@@ -1214,10 +1214,12 @@ documents freely and sets any metadata on them.
 
 A name is free for `add` only while no document of an earlier source of that name is
 live, since a new source of the name would take them over. A removed source whose
-documents wait to be removed refuses its name with `SOURCE_DELETE_PENDING` until they
-are gone; one whose documents were kept refuses it with `SOURCE_DOCUMENTS_KEPT` until
-they are removed (`knowledge.source.remove` with `delete_documents=true`, which takes
-the removed source and removes them for good). A removed source with no documents frees its name at once.
+documents wait to be removed, or whose copies a revocation purge is deleting (a removed
+rolling source's), refuses its name with `SOURCE_DELETE_PENDING` until they are gone,
+the purge's refusal naming when it is due; one whose documents were kept refuses it with
+`SOURCE_DOCUMENTS_KEPT` until they are removed (`knowledge.source.remove` with
+`delete_documents=true`, which takes the removed source and removes them for good). A
+removed source with no documents frees its name at once.
 
 `update` takes `add_items` and `remove_items`, each also as links (`add_links`,
 `remove_links`), and a new `include`. An added item of the same type and id as a stored
@@ -5945,7 +5947,8 @@ admin, or for an org admin's token scoped to namespaces) that also administers t
 namespace; over MCP the call is refused with `OP_NOT_ON_MCP`; an `add` that sends it is
 refused with `BAD_CONFIG` (record it once the source is added); and a source of another
 kind refuses the key as unknown. During a rolling upgrade the call answers 503
-`OVERLOADED` until every Loom process keeps the option (rule 1022).
+`OVERLOADED` until every Loom process reads the attestation, since an older build's card
+keeps the 30-day limit over an attested source (rule 1022).
 
 **Removal and a revoked credential.** Removing a rolling source purges every copy it
 wrote within `LOOM_ROLLING_REVOCATION_PURGE_S` of the removal, its terms keeping none

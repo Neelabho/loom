@@ -4,8 +4,8 @@ permission, which lifts the source's 30-day limit, and withdraws it.
 A defect these fail on: an attestation a namespace admin or a scoped token records, the
 reference kept on the registry row or answered, an attestation that does not lift the
 limit, a withdrawal that leaves a window past it, the key taken on an add or by a kind
-that takes none, a write before every replica keeps the option on its rewrite, and an
-answer that says a removal keeps copies it purges.
+that takes none, a write before every replica's card reads the option, and an answer
+that says a removal keeps copies it purges.
 """
 
 from __future__ import annotations
@@ -44,14 +44,16 @@ NAME = "design-decks"
 
 @pytest.fixture
 def fleet(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    """The migration every live process runs, and each fleet read a call makes."""
-    state: dict[str, Any] = {"at": TERMS_ATTESTATION_MIGRATION, "asked": []}
+    """The migration every live process runs, and each fleet read a call makes, through
+    the process's cache or not."""
+    state: dict[str, Any] = {"at": TERMS_ATTESTATION_MIGRATION, "asked": [], "cached": []}
 
     async def _fleet_at(ch: Any, migration: int) -> bool:
         state["asked"].append(migration)
         return migration <= state["at"]
 
     async def _fleet_at_cached(migration: int) -> bool:
+        state["cached"].append(migration)
         return migration <= state["at"]
 
     monkeypatch.setattr(machines, "fleet_at", _fleet_at)
@@ -265,8 +267,9 @@ def test_mining_is_judged_on_the_options_the_update_leaves(
 def test_an_attestation_waits_for_every_replica_and_writes_nothing(
     fake: _Store, fleet: dict[str, Any], no_grant_reads: None
 ) -> None:
-    """Fails when an attestation is written while a replica that does not know the option
-    may rewrite the row without it, which would bring the limit back unasked."""
+    """Fails when an attestation is written while a replica of an older build may run,
+    whose card keeps the kind's 30-day limit over an attested source and would show and
+    decide by the mode the attestation lifted."""
     src = _added(fake)
     fleet["at"] = TERMS_ATTESTATION_MIGRATION - 1
     detail = _refusal(app.handle_knowledge_source_update(_attest()))
@@ -287,3 +290,23 @@ def test_an_entry_says_whether_a_removal_purges_its_copies(
     # An attested source that sets no window keeps its copies as any source.
     _run(app.handle_knowledge_source_update(_attest()))
     assert not _listed().removal_purges and not _inspected().removal_purges
+
+
+def test_a_list_reads_the_fleet_once_and_only_for_a_rolling_source(
+    fake: _Store, fleet: dict[str, Any], no_grant_reads: None
+) -> None:
+    """Fails when a list reads the fleet for each rolling source it lists, a read each on
+    the request path while the fleet cannot be read (the cache keeps no such answer), or
+    reads it with no rolling source listed."""
+    _added(fake)
+    _added(fake, name="design-decks-2")
+    listed = KnowledgeSourceListInput(org=ORG, namespace=NS)
+    out = _run(app.handle_knowledge_source_list(listed))
+    assert [e.removal_purges for e in out.sources] == [True, True]
+    assert fleet["cached"].count(TERMS_ATTESTATION_MIGRATION) == 1
+    for name in (NAME, "design-decks-2"):
+        attest = _attest().model_copy(update={"name": name})
+        _run(app.handle_knowledge_source_update(attest))
+    fleet["cached"].clear()
+    _run(app.handle_knowledge_source_list(listed))
+    assert TERMS_ATTESTATION_MIGRATION not in fleet["cached"]

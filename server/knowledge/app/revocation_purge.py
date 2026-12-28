@@ -212,16 +212,18 @@ def _merged_homes(entry: Revocation, homes: Sequence[str]) -> tuple[str, ...]:
 async def queue(src: KnowledgeSource, *, cause: Cause, learned_at: datetime) -> bool:
     """Queue the revocation purge of `src` when it is rolling or its mode cannot be read;
     the caller holds the source's sources lease, and its principal is the learned row's
-    actor. True when an entry was written. An entry already pending keeps its earlier
-    time and its walk, and takes `src`'s row and the homes it reaches when the row is
-    newer: an access switch since can have synced copies to a home the entry does not
-    name. A removal (`source_removed`, queued while the row is still active) turns a
-    pending entry's cause to its own, the earlier time, bound, walk and removal cause
-    kept, since the leg reads no removed source's mode again. A new entry over a done one
-    whose copies a hold still defers takes over the following of their release
-    (`_clean_released`): its homes, its removal cause, the time its deferred records
-    count from and the time its released copies' receipts are owed from. A source that
-    is not rolling is left to the restorable retirement its trigger queued."""
+    actor. True when an entry was written, or one already pending carries `cause`: a
+    removal retried after one that queued its entry and failed finds that entry standing.
+    An entry already pending keeps its earlier time and its walk, and takes `src`'s row
+    and the homes it reaches when the row is newer: an access switch since can have
+    synced copies to a home the entry does not name. A removal (`source_removed`, queued
+    while the row is still active) turns a pending entry's cause to its own, the earlier
+    time, bound, walk and removal cause kept, since the leg reads no removed source's
+    mode again. A new entry over a done one whose copies a hold still defers takes over
+    the following of their release (`_clean_released`): its homes, its removal cause,
+    the time its deferred records count from and the time its released copies' receipts
+    are owed from. A source that is not rolling is left to the restorable retirement its
+    trigger queued."""
     rolling = await is_rolling(src)
     if rolling is False:
         return False
@@ -230,7 +232,7 @@ async def queue(src: KnowledgeSource, *, cause: Cause, learned_at: datetime) -> 
     if existing is not None and existing.state == "pending":
         removed = cause == SOURCE_REMOVED and existing.cause != SOURCE_REMOVED
         if existing.row_version >= src.version and not removed:
-            return False
+            return existing.cause == cause
         copies = await _copies_of(src)
         await queue_store.write(
             dataclasses.replace(

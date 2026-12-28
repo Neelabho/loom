@@ -2898,8 +2898,10 @@ since mirror ownership goes by source id, and it counts toward no source quota w
 waits; its pending retirement shows to a platform admin only. `remove` with
 `delete_documents` removes the source's documents for good, and without it they stay as
 kept documents, which `add` of the same name refuses to take over
-(`SOURCE_DOCUMENTS_KEPT`). A mirrored source's documents always go: retired, or removed
-for good from the mirror with `delete_documents` ([below](#the-mirror)).
+(`SOURCE_DOCUMENTS_KEPT`), unless the source was rolling: its removal purges them, and
+`add` answers `SOURCE_DELETE_PENDING` until they are gone. A mirrored source's documents
+always go: retired, or removed for good from the mirror with `delete_documents`
+([below](#the-mirror)).
 
 ## Credentials
 

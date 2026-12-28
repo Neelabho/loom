@@ -1,16 +1,17 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { installApi, isRecord } from "./fixtures";
-import { journeyAnswer } from "./sourceSetupSteps";
+import { journeyAnswer, journeyRefusal } from "./sourceSetupSteps";
 
 // A rolling Drive source read with the namespace's shared credential, from its add to an
 // org admin's terms attestation: Library → Sources adds it, and its contract shows the terms'
 // 30-day ceiling and its 28-day window with mining off; its details keep the age of its
 // oldest copy below the window; its row says the purge a revoked credential started and
 // when it ended, and Holds and erasures lists the purge's receipt; Regression suites refuses
-// to pin one of its documents; and the attestation lifts the ceiling. Every answer another
-// plane serves is a `journeys/` file, which `tests/unit/test_journey_fixtures.py` holds to
-// its op's output model, but for the one refusal below; the fake server answers from the
-// step's, as the upstream, the governance worker and the suite store would leave them.
+// to pin one of its documents; and the attestation lifts the ceiling. Every answer and
+// refusal another plane serves is a `journeys/` file, which
+// `tests/unit/test_journey_fixtures.py` holds to its op's output model or to the server's
+// error body for its reason; the fake server answers from the step's, as the upstream, the
+// governance worker and the suite store would leave them.
 
 const NAME = "acme-decks";
 const FOLDER = "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp";
@@ -19,15 +20,8 @@ const SUITE = "decks";
 const WINDOW = 28;
 const REFERENCE = "contract 12";
 const ATTESTED = "2026-12-02T09:00:00Z";
-// The refusal `knowledge.suites.publish` answers a pin of a rolling source's document: an
-// error, which no op's output model holds, so it is written here as the server words it.
-const PIN_ROLLING = {
-  code: "VALIDATION_FAILED",
-  message: `case 'deck-review': \`pins[0].key\` names a document of the rolling source '${NAME}', whose terms keep derived copies at most ${WINDOW} days, so a suite cannot pin it`,
-  reason: "pin_rolling",
-  field: "pins[0].key",
-  case_id: "deck-review",
-};
+// The refusal `knowledge.suites.publish` answers a pin of a rolling source's document.
+const PIN_ROLLING = journeyRefusal("rolling-drive-pin-refused.json");
 
 type Json = Record<string, unknown>;
 
@@ -145,7 +139,7 @@ test("a rolling Drive source keeps no copy past its window, purges every copy wi
   );
   await page.route("**/v1/knowledge.suites.publish", (route) => {
     sent.publish.push(body(route.request()));
-    return route.fulfill({ status: 422, json: { detail: PIN_ROLLING } });
+    return route.fulfill(PIN_ROLLING);
   });
 
   // Library → Sources → Add a source adds the shared Drive source. Its contract shows the
@@ -228,7 +222,7 @@ test("a rolling Drive source keeps no copy past its window, purges every copy wi
   await page.getByRole("menuitem", { name: "Pin current evidence", exact: true }).click();
   const publish = page.getByRole("dialog", { name: `Publish ${SUITE}?` });
   await publish.getByRole("button", { name: "Publish", exact: true }).click();
-  await expect(page.getByRole("alert").filter({ hasText: PIN_ROLLING.message })).toBeVisible();
+  await expect(page.getByRole("alert").filter({ hasText: String(PIN_ROLLING.json.detail.message) })).toBeVisible();
   expect(sent.publish).toEqual([expect.objectContaining({ suite: SUITE, expected_revision: 2 })]);
   await expect(page.getByRole("button", { name: "Publish (1)", exact: true })).toBeVisible();
 

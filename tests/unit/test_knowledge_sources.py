@@ -2319,6 +2319,39 @@ def test_a_name_whose_kept_documents_remain_cannot_be_added_again(fake: _Store) 
     assert "delete_documents=true" in str(e.value) and "4 left" in str(e.value)
 
 
+def test_a_name_whose_copies_are_being_purged_is_free_once_they_are_gone(
+    fake: _Store,
+) -> None:
+    """Fails when the name of a removed source whose revocation purge is pending is refused
+    as one whose documents were kept, which asks for a removal for good the purge already
+    does, or when the refusal does not say when they go."""
+    asyncio.run(app.handle_knowledge_source_add(_add()))
+    src = fake.rows[(ORG, NS, "design-decks")]
+    fake.documents["design-decks"] = 4
+    _remove()
+    entry = fake.revocations[src.source_id] = Revocation(
+        org=ORG,
+        namespace=NS,
+        name=src.name,
+        source_id=src.source_id,
+        kind="gdrive",
+        homes=(NS,),
+        tag="source:design-decks",
+        prefix="",
+        cause="source_removed",
+        learned_at=datetime(2026, 4, 1, 9, 0, tzinfo=UTC),
+        due_by=datetime(2026, 4, 1, 10, 0, tzinfo=UTC),
+        removal_cause="source_removed",
+    )
+    with pytest.raises(ValidationError) as e:
+        asyncio.run(app.handle_knowledge_source_add(_add()))
+    assert e.value.to_detail()["code"] == "SOURCE_DELETE_PENDING"
+    assert "being purged (4 left, due by 2026-04-01T10:00:00+00:00)" in str(e.value)
+    # A copy the purge left, a held one, is kept as any removed source's.
+    fake.revocations[src.source_id] = dataclasses.replace(entry, state="done")
+    assert _code(app.handle_knowledge_source_add(_add())) == "SOURCE_DOCUMENTS_KEPT"
+
+
 def test_a_source_lives_on_any_namespace(fake: _Store) -> None:
     out = asyncio.run(app.handle_knowledge_source_add(_add(namespace="team-notes")))
     assert out.namespace == "team-notes"
@@ -4723,8 +4756,9 @@ class _Governed:
         self.admin = True
         self.fail_reads = False
         self.checks: dict[str, Any] = {}  # a recording source's store check row
-        # Each revocation purge queued: the source, the cause, the time, the lease held.
-        self.purges: list[tuple[str, str, datetime, bool]] = []
+        # Each revocation purge queued: the source, the cause, the time, the lease held
+        # and whether the source's stored row was active.
+        self.purges: list[tuple[str, str, datetime, bool, bool]] = []
 
     def log(self, statement: str) -> None:
         self.sent.append((statement, self.held))
@@ -4886,7 +4920,8 @@ def governed(fake: _Store, monkeypatch: pytest.MonkeyPatch) -> _Governed:
         return g.admin
 
     async def queue_purge(src: KnowledgeSource, *, cause: str, learned_at: datetime) -> bool:
-        g.purges.append((src.name, cause, learned_at, g.held))
+        active = fake.rows[(src.org, src.namespace, src.name)].active
+        g.purges.append((src.name, cause, learned_at, g.held, active))
         return True
 
     async def cancel_candidates(org: str, ns: str, change_id: str) -> int:
@@ -5160,8 +5195,8 @@ def test_removing_a_rolling_source_queues_the_purge_of_its_copies(
     asyncio.run(app.handle_knowledge_source_add(_add()))
     before = datetime.now(UTC)
     out = _remove()
-    [(name, cause, at, held)] = governed.purges
-    assert (name, cause, held) == ("design-decks", "source_removed", True)
+    [(name, cause, at, held, active)] = governed.purges
+    assert (name, cause, held, active) == ("design-decks", "source_removed", True, True)
     assert before - timedelta(seconds=1) <= at <= datetime.now(UTC)
     assert out.copies == "purging"
     # The retirement entry is written as for any source.

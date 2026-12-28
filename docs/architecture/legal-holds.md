@@ -394,10 +394,9 @@ so the Slack evaluator still answers for a mirrored Slack source, and the
 `("gdrive", "credential_revoked")` evaluator for a shared Drive source, which cancels once
 the source's token passes again and a turn ended ok after the record. A removed rolling
 source's held copy has a record of cause `source_removed`, deleted for good at the release
-whatever the source's kind. Once the release has
-deleted a copy, the revocation leg's next pass deletes the read receipts filed for it while
-the hold kept it, as the purge did for the copies it reached, and a failed delete is run
-again by the pass after.
+whatever the source's kind. Once the release has deleted a copy, the revocation leg's next
+pass deletes the read receipts filed for it while the hold kept it, as the purge did for
+the copies it reached, and a failed delete is run again by the pass after.
 
 Placing or updating a hold whose targets name a rolling source answers a warning for each
 such source, in `warnings` and in the dialog:
@@ -405,14 +404,15 @@ such source, in `warnings` and in the dialog:
 > Hold H-7 covers rolling source 'notes'. Its copies stay past the terms bound, and a
 > credential revocation's purge waits until the hold is released.
 
-A source is rolling here as the revocation purge decides it (`revocation_purge.rolling_ids`):
-a native source whose sync writes its copies under a window is rolling without a read,
-whatever its card computes, and the other named sources' modes are read together, one
-statement each for their cards and sync states. A failed read of the sources or of their modes answers no warning and is noted in
-`degraded`. A hold's `conflicts.revocation_purge` counts the deferred records of
-cause `credential_revoked` its targets cover, shown to the hold's namespace admins as the
-other conflicts are. A document target is counted at its own address, so a place or update
-dry run counts a deferral no active hold names yet.
+A source is rolling here as the revocation purge decides it
+(`revocation_purge.rolling_ids`): a native source whose sync writes its copies under a
+window is rolling without a read, whatever its card computes, and the other named sources'
+modes are read together, one statement each for their cards and sync states. A failed read
+of the sources or of their modes answers no warning and is noted in `degraded`. A hold's
+`conflicts.revocation_purge` counts the deferred records of cause `credential_revoked` its
+targets cover, shown to the hold's namespace admins as the other conflicts are. A document
+target is counted at its own address, so a place or update dry run counts a deferral no
+active hold names yet.
 
 ## Why a hold refuses a table TTL
 

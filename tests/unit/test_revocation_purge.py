@@ -1556,6 +1556,20 @@ async def test_a_removal_that_failed_after_queuing_purges_nothing(
     assert (world.removed_calls, world.receipts()) == ([], [])
 
 
+async def test_a_retried_removal_finds_its_entry_standing(world: World) -> None:
+    """Fails when a removal retried after one that queued its entry and raised before it
+    retired the row answers that it queued no purge, so its `copies` says the documents
+    stay while the standing entry purges them on the leg's next pass."""
+    world.copies = {NS: ["drive/a"]}
+    assert await rp.queue(_src(), cause="source_removed", learned_at=LEARNED)
+    later = LEARNED + timedelta(minutes=5)
+    assert await rp.queue(_src(), cause="source_removed", learned_at=later)
+    assert len(world.writes) == 1 and world.entry().learned_at == LEARNED
+    world.src, world.rolling = _src(active=False), None
+    tally = await rp.run_leg(stop_at=1000.0)
+    assert (tally.done, world.entry().state) == (1, "done")
+
+
 async def test_a_removal_over_a_cut_walk_counts_what_the_walk_wrote(world: World) -> None:
     """Fails when a removal that takes over a revocation whose walk a pass cut leaves the
     records that walk wrote outside the entry: the receipt undercounts the copies removed
