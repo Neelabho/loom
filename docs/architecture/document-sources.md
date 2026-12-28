@@ -4673,19 +4673,28 @@ row of them names a person while one could run.
    so a fetch that waits or is given up leaves no presenter who lost the item reading the
    old text. Then each listed item is synced as the kind's sync syncs each item it lists
    (`source_sync.sync_item`): a copy stored at the listed revision is skipped, unless its
-   chunks are not searchable (a write cut between its row and its chunks) or it is marked
-   to be fetched again (a narrowed strip rule), and its links are derived again when they
-   are behind its text. Any other item is fetched once, through the presenter who listed
-   it first (the next one whose account opens when theirs does not), whose account is
-   opened only then, and written as the kind's sync writes it. How a fetch's error reads,
-   given up or waiting, is the kind's (`ListingAdapter.failure_of`). The fetches stop at
-   the pass's document bound
-   (`knowledge_source_mirror_documents_per_pass`, shared by the mirrored phase) or its
-   time, and the rest wait for a later pass; no list waits on them. A synced block
-   whose content lives under another page's block is left out of the fetched text,
-   counted with the page's left-out blocks (`notion.page_blocks` without
-   `synced_copies`): that page may be one only the fetching presenter opens, and the copy
-   is read by every presenter of this one.
+   chunks are not searchable (a write cut between its row and its chunks), it is marked
+   to be fetched again (a narrowed strip rule) or the kind reads it again
+   (`ListingAdapter.refetch`: the page store's copy read within
+   `source_sync_notion.SETTLE_S` of its revision, whose stamp is coarser than its
+   edits), and its links are derived again when they are behind its text. Any other item
+   is fetched once, through the presenter who listed it first (the next one whose
+   account opens when theirs does not), whose account is opened only then and only while
+   the pass's bound has room, and written as the kind's sync writes it. How a fetch's
+   error reads, given up or waiting, is the kind's (`ListingAdapter.failure_of`). An
+   item given up stays so at its revision: as for every mirrored source, a turn lists in
+   full once the full interval
+   (`knowledge_source_sync_full_interval_seconds`) has passed or on a full sync request,
+   and only such a turn gives each given-up item one more try. The fetches stop at the
+   pass's document bound (`knowledge_source_mirror_documents_per_pass`, shared by the
+   mirrored phase) or its time, and the rest wait for a later pass; no list waits on
+   them. Nothing a page shows of another page is fetched into its text
+   (`source_sync_notion.read_blocks` without `other_pages`): a synced block whose content
+   lives under another page's block is left out unread, and a page or database mention,
+   in its blocks or its properties, reads `[a linked page]` instead of the title the
+   store answers the fetching account (`kinds.notion.leave_out_mentions`), each counted
+   with the page's left-out blocks. That page may be one only the fetching presenter
+   opens, and the copy is read by every presenter of this one.
 5. **Retire.** In a pass whose fetches all ran, a stored copy whose item no current
    listing holds, or holds only held back, is retired, so once nobody presents every copy
    is retired; until then step 4 has written its list unread. A listing of nothing where

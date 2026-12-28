@@ -3,28 +3,50 @@ LOOM_CH_HOST: the current listings read back grouped by address hold each presen
 person's `complete_pass` alone, as their latest row names it, for a source of ten
 thousand presenters too, each address with its set's id; a new listing's dropped
 addresses are those the last one held; a presenter set is known in the mirror that
-interned it alone; and a pass deletes the listings no presenter row names.
+interned it alone; and a pass deletes the listings no presenter row names. Then the
+source's sync turns in this process, on a kind fake that lists each person's own pages,
+over every real store: each page is stored once under its presenter set, a page nobody
+lists any more is written unread until a pass whose fetches all ran retires it, a page
+given up is not fetched again at its revision, and once nobody presents every copy is
+retired.
 
 A defect these fail on: an address read from a stopped or waiting person's listing, from
 an older pass or an older version of a presenter row, or from another source; a read
 that sends the presenters' pointers with the statement, which a large source outgrows;
 a dropped address the new listing still holds; a set taken as interned in another
-mirror; and a delete the replicated table refuses, or one that takes a listing a row
-still names or one begun since the pass started. Skips without LOOM_CH_HOST.
+mirror; a delete the replicated table refuses, or one that takes a listing a row still
+names or one begun since the pass started; a copy whose stored list names other than its
+item's set, or a set the mirror does not hold; a copy nobody lists left readable, or
+retired by a pass that left a fetch for later; a given-up page fetched at every pass;
+and a copy kept once nobody presents. Skips without LOOM_CH_HOST.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import json
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
-from server.knowledge.domain import observed
+import pytest
+
+from server.clients import notion
+from server.core import instances
+from server.core.ch import get_client, sequential_reads
+from server.knowledge.app import connected_accounts, notion_paths, observed_listing, source_sync
+from server.knowledge.app import presenters as presenting
+from server.knowledge.domain import access_list, observed
+from server.knowledge.domain.kinds import ListedItem, NativeDocument
+from server.knowledge.domain.sources import OBSERVED_ACCESS, KnowledgeSource, source_id_tag
 from server.knowledge.store import presenters
+from server.knowledge.store import sources as source_store
+from tests.integration._delegation import add_namespace
 from tests.integration._eventually import wait_until
 from tests.integration._in_process import run
-from tests.integration._resources import unique_org
+from tests.integration._resources import mirrored_sources_on, unique_org
 
 NS = "support"
 ADA, BOB, CAT, DEE = "ada@example.com", "bob@example.com", "cat@example.com", "dee@example.com"
@@ -194,3 +216,173 @@ def test_a_pass_deletes_the_listings_no_presenter_row_names(ch_client: Any) -> N
     kept = [("other", "p0"), ("wiki", "p1"), ("wiki", "p2"), ("wiki", "p4")]
     assert run(scenario) == 2
     wait_until(lambda: left() == kept, description="the superseded listings deleted")
+
+
+# -- the source's turns over every real store -------------------------------------------
+
+EDITED = datetime(2026, 3, 1, 9, tzinfo=UTC)
+
+
+def _page(n: int) -> str:
+    return f"https://www.notion.so/Page-{n:032x}"
+
+
+@dataclasses.dataclass
+class _Pages:
+    """The kind fake: the pages each person's own account opens, every one at EDITED,
+    and the pages fetched, in order; a fetch of a page in `too_large` raises as the page
+    store's does past its size bound. Its errors, its stale reads and its ids are the
+    page store's own (`notion_paths.PageStoreListing`)."""
+
+    opens: dict[str, list[int]]
+    too_large: frozenset[int] = frozenset()
+    fetched: list[int] = dataclasses.field(default_factory=list)
+    complete_enumeration: bool = True
+    page_size: int = 100
+    documented: Any = notion.DOCUMENTED
+    failure_of = staticmethod(notion_paths.PageStoreListing.failure_of)
+    refetch = staticmethod(notion_paths.PageStoreListing.refetch)
+    item_id = staticmethod(notion_paths.page_id_of)
+
+    async def list_for(self, presenter_conn: Any) -> AsyncIterator[ListedItem]:
+        for n in self.opens.get(presenter_conn.person, []):
+            yield ListedItem(_page(n), EDITED)
+
+    async def lookup(self, presenter_conn: Any, address: str) -> bool:
+        return False
+
+    def private_to_one(self, item: ListedItem) -> bool | None:
+        return None
+
+    async def fetch(self, presenter_conn: Any, address: str) -> NativeDocument:
+        n = int(address.rsplit("-", 1)[1], 16)
+        self.fetched.append(n)
+        if n in self.too_large:
+            raise notion.TooLarge(f"page {n}: too_large")
+        return NativeDocument(
+            source_uri=address,
+            item_id=str(notion_paths.page_id_of(address)),
+            title=f"Page {n}",
+            text=f"The text of page {n}.",
+            link=address,
+            tags=(),
+            revision=EDITED.isoformat(),
+            ingested_format="markdown",
+            modified_at=EDITED,
+            created_at=None,
+            author="",
+            author_kind="person",
+            status="current",
+            item_type="other_document",
+            turn_map=None,
+            access=None,
+            counts={},
+        )
+
+
+@pytest.mark.usefixtures("ch_target_required")
+def test_the_source_s_turns_store_each_page_once_under_its_set_and_retire_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Four turns of an observed source as a sync pass runs them, every presenter due at
+    each. The first stores each page once, its list naming the set of the presenters
+    that list it, the set interned in the mirror, and gives up a page past the size
+    bound. At the second bob has left: the page he alone listed is written unread, and
+    with no room for ada's new page nothing is retired. The third fetches that page,
+    retires bob's and leaves the given-up page unfetched, its wait kept. Once nobody
+    presents, the fourth retires every copy."""
+    tag = uuid.uuid4().hex[:6]
+    org, ns = unique_org("observed-turns"), f"wiki-{tag}"
+    src = KnowledgeSource(
+        org=org,
+        namespace=ns,
+        name="team-wiki",
+        kind="notion",
+        source_id=str(uuid.uuid4()),
+        access=OBSERVED_ACCESS,
+    )
+    kind = _Pages({ADA: [1, 2, 3], BOB: [2, 4]}, too_large=frozenset({3}))
+    standing = {ADA: True, BOB: True}
+
+    async def still(src: Any, row: presenters.PresenterRow) -> bool | None:
+        return standing[row.person]
+
+    async def account(src: Any, person: str, connection_id: str, **_: Any) -> Any:
+        return SimpleNamespace(person=person)
+
+    async def every_process_lists(migration: int) -> bool:
+        return True
+
+    mirrored_sources_on(monkeypatch)
+    monkeypatch.setattr(observed_listing, "adapter_for", lambda src: kind)
+    monkeypatch.setattr(observed_listing, "cadence_of", lambda src: 0)
+    monkeypatch.setattr(presenting, "still_presents", still)
+    monkeypatch.setattr(connected_accounts, "presenter_access", account)
+    monkeypatch.setattr(instances, "fleet_at_cached", every_process_lists)
+
+    async def turn(left: int) -> source_sync.TurnResult:
+        stored = await source_store.get_source(org, ns, src.name)
+        assert stored is not None
+        pass_ = source_sync.Pass(budget=source_sync._budget(), left=left)
+        ended = await source_sync._sync_one(stored, pass_, source_sync.PassResult())
+        assert ended is not None and ended.status == "ok", (ended.error, ended.note)
+        return ended
+
+    async def copies(mirror: str) -> dict[int, access_list.AccessList]:
+        """Each live copy's list, by page."""
+        with sequential_reads():
+            found = await source_store.every_copy(org, mirror, source_id_tag(src.source_id))
+        page = {c["source_uri"]: int(c["file_id"].replace("-", ""), 16) for c in found}
+        return {page[c["source_uri"]]: access_list.from_json(c["access_json"]) for c in found}
+
+    def set_of(*people: str) -> access_list.AccessList:
+        return access_list.AccessList(presenters=observed.presenter_set_id(people))
+
+    async def scenario() -> None:
+        await add_namespace(get_client(), org, ns, classification="standard")
+        await source_store.insert_source(src)
+        await presenters.write(
+            [
+                presenters.presenter_row(
+                    org,
+                    ns,
+                    src.source_id,
+                    person,
+                    connection_id=f"conn-{person[0]}",
+                    consented_at=datetime.now(UTC),
+                    notice_version=observed.NOTICE_VERSION,
+                    version=1,
+                    single_presenter_opt_in=True,
+                )
+                for person in (ADA, BOB)
+            ]
+        )
+
+        first = await turn(40)
+        mirror = first.mirror
+        assert first.full and first.complete and first.reasons == {"too_large": 1}
+        assert await copies(mirror) == {1: set_of(ADA), 2: set_of(ADA, BOB), 4: set_of(BOB)}
+        ids = [observed.presenter_set_id(m) for m in ([ADA], [ADA, BOB], [BOB])]
+        assert await presenters.known_sets(org, mirror, ids) == set(ids)
+        assert sorted(kind.fetched) == [1, 2, 3, 4]
+
+        standing[BOB] = False
+        kind.opens[ADA] = [1, 2, 3, 5]
+        second = await turn(0)
+        assert not second.complete
+        assert await copies(mirror) == {1: set_of(ADA), 2: set_of(ADA), 4: access_list.UNREAD}
+
+        third = await turn(40)
+        assert third.complete and third.reasons == {"too_large": 1}
+        assert await copies(mirror) == {1: set_of(ADA), 2: set_of(ADA), 5: set_of(ADA)}
+        assert sorted(kind.fetched) == [1, 2, 3, 4, 5]
+        assert not (second.full or third.full)  # the full interval has not passed
+        with sequential_reads():
+            state = json.loads((await source_sync.mirror_state(src, mirror))["detail"])
+        assert state["file_waits"][notion_paths.page_id_of(_page(3))][2] == "too_large"
+
+        standing[ADA] = False
+        fourth = await turn(40)
+        assert fourth.complete and await copies(mirror) == {}
+
+    run(scenario)

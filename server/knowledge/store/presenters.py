@@ -21,16 +21,17 @@ sources may name them."""
 
 from __future__ import annotations
 
+import time
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from itertools import batched
 from typing import Any, Final
 
 from server.core.ch import decision_reads, own_write_reads, query_tag
 from server.core.ch_stream import stream_rows
 from server.core.ch_writes import committed_insert_settings
-from server.core.datetimes import as_aware_utc
+from server.core.datetimes import UNIX_EPOCH, as_aware_utc
 from server.core.repo_base import _CHClient, _default_client
 from server.knowledge.domain.observed import (
     JOINED_STATES,
@@ -44,7 +45,7 @@ TABLE: Final = "loom.knowledge_source_presenters"
 LISTING_TABLE: Final = "loom.knowledge_presenter_listing"
 SETS_TABLE: Final = "loom.knowledge_presenter_sets"
 # What `last_complete_listing_at` holds before a presenter's first complete listing.
-NEVER: Final = datetime(1970, 1, 1, tzinfo=UTC)
+NEVER: Final = UNIX_EPOCH
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +108,12 @@ def presenter_row(
         single_presenter_opt_in=single_presenter_opt_in,
         opt_in_spaces=tuple(sorted(set(opt_in_spaces))),
     )
+
+
+def next_version(prior: PresenterRow | None) -> int:
+    """The version a new write of a presenter row takes: above `prior`'s, on this
+    process's clock."""
+    return max(time.time_ns(), prior.version + 1 if prior else 0)
 
 
 def _columns(row: PresenterRow) -> dict[str, Any]:
@@ -310,7 +317,6 @@ async def write_listing(rows: Sequence[ListingRow], *, ch: _CHClient | None = No
     )
 
 
-_EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
 # Each presenting person's current listing: the pass id their row names, on the presenter
 # table's sort key, so no list of pass ids travels with the statement.
 _CURRENT_PASSES: Final = (
@@ -361,7 +367,7 @@ async def current_addresses(
                     address=str(r["address"]),
                     presenters=held[0],
                     set_id=held[1],
-                    edited_at=None if ms is None else _EPOCH + timedelta(milliseconds=int(ms)),
+                    edited_at=None if ms is None else UNIX_EPOCH + timedelta(milliseconds=int(ms)),
                     first=names.setdefault(first, first),
                 )
             )
@@ -523,6 +529,7 @@ __all__ = [
     "dropped_addresses",
     "joined_count",
     "known_sets",
+    "next_version",
     "own_rows",
     "presenter_row",
     "source_rows",

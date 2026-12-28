@@ -87,6 +87,9 @@ SETTLE_S = 90.0  # not a setting: a margin on the store's stamp resolution and c
 _MAX_BLOCK_HOPS = 4  # not a setting: a bound on one lookup's requests
 # The metadata and sync-state key of the blocks left out, by type.
 SKIPPED_BLOCKS = "skipped_blocks"
+# The count, among the blocks left out, of the mentions whose title a read through one
+# person's account leaves out (`read_blocks`).
+MENTION_SKIPPED = "mention"
 # The metadata key of what else a copy dropped, by reason (`kinds.notion.page_document`).
 DROPPED = "dropped"
 # The mark on a stored copy whose revision has no turn map (`stored_pages`).
@@ -583,15 +586,21 @@ async def read_blocks(
     page_id: str,
     *,
     layout: frozenset[str] = frozenset(),
-    synced_copies: bool = True,
+    other_pages: bool = True,
 ) -> PageRead:
     """Read one page's blocks and convert them (`convert.page_markdown_spans` with
-    `layout`); without `synced_copies` every synced copy is left out unread
-    (`notion.page_blocks`). The client's errors raise."""
+    `layout`). Without `other_pages`, what the page shows of other pages is left out and
+    counted with the blocks left out: every synced copy, unread (`notion.page_blocks`),
+    and the title of every page and database mention, counted as `mention`
+    (`kinds.notion.leave_out_mentions`). The client's errors raise."""
     blocks = await notion.page_blocks(
-        token, page_id, max_requests=MAX_BLOCK_REQUESTS, synced_copies=synced_copies
+        token, page_id, max_requests=MAX_BLOCK_REQUESTS, synced_copies=other_pages
     )
-    return PageRead(blocks, *convert.page_markdown_spans(blocks, layout=layout))
+    mentions = 0 if other_pages else kind.leave_out_mentions(blocks)
+    markdown, spans, skipped = convert.page_markdown_spans(blocks, layout=layout)
+    if mentions:
+        skipped[MENTION_SKIPPED] = mentions
+    return PageRead(blocks, markdown, spans, skipped)
 
 
 async def read_page(
@@ -747,6 +756,7 @@ async def _add_new_children(t: _Turn, children: list[str]) -> None:
 
 __all__ = [
     "MAX_BLOCK_REQUESTS",
+    "MENTION_SKIPPED",
     "SETTLE_S",
     "TurnStop",
     "block_page",

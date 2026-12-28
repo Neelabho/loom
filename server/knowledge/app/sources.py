@@ -4541,13 +4541,11 @@ def _require_access_options(kind: str, access: str | None, options: Mapping[str,
 
 def _require_cadence_added(cadence_s: int) -> None:
     """Refuse an observed source's listing cadence an add sent below a pass's interval or
-    above half the listing bound (`observed_listing.cadence_check`): a new source has no
-    presenter yet."""
+    above half the listing bound (`observed_listing.bounds_check`): a new source has no
+    presenter yet, so no rate binds."""
     from server.knowledge.app import observed_listing  # it imports this module
 
-    observed_listing.cadence_check(
-        cadence_s, presenters=0, requests=0, rate_rps=notion_client.DOCUMENTED.rps
-    )
+    observed_listing.bounds_check(cadence_s)
 
 
 async def _require_cadence_settable(src: KnowledgeSource, cadence_s: int) -> None:

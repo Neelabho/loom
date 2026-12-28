@@ -248,21 +248,25 @@ def private_to_one(item: ListedItem) -> bool | None:
 
 async def fetch(presenter_conn: Credential, address: str) -> NativeDocument:
     """The page at `address`, read through a person's own account and composed as the
-    sync composes its copy (`kinds.notion.page_document`), unwritten. Every synced copy
-    on it is left out unread, as one whose original cannot be read: its content is the
-    original's, which may sit on a page only this person opens, and the copy is stored
-    for every presenter of the page. ValueError for an address of no page, before any
-    request. A page `lookup` answers False for raises `notion.NotFound`, and one the sync
-    writes no copy of (`source_sync_notion.unwritten`) `notion.TooLarge` past the size
-    bound, else `NoText`; the client's other errors raise as they are."""
+    sync composes its copy (`kinds.notion.page_document`), unwritten, with nothing it
+    shows of other pages (`source_sync_notion.read_blocks` without `other_pages`): the
+    copy is stored for every presenter of the page, and another page may be one only
+    this person opens. Every synced copy on it is left out unread, as one whose original
+    cannot be read, and every page and database mention in its blocks and properties
+    reads with no title (`kinds.notion.leave_out_mentions`). ValueError for an address
+    of no page, before any request. A page `lookup` answers False for raises
+    `notion.NotFound`, and one the sync writes no copy of
+    (`source_sync_notion.unwritten`) `notion.TooLarge` past the size bound, else
+    `NoText`; the client's other errors raise as they are."""
     page_id = page_id_of(address)
     if page_id is None:
         raise ValueError("not a page address")
     page = await _open_page(presenter_conn, page_id)
     if page is None:
         raise notion.NotFound(f"page {page_id}: not open", status=404)
+    kind.leave_out_mentions(page.get("properties"))  # its title and leading lines
     item = pages.page_item(page)
-    read = await pages.read_blocks(presenter_conn, page_id, synced_copies=False)
+    read = await pages.read_blocks(presenter_conn, page_id, other_pages=False)
     uri = sync.source_uri_of(item)
     doc = kind.page_document(item, read.blocks, read.markdown, read.spans, uri=uri)
     if reason := pages.unwritten(doc):
@@ -276,7 +280,8 @@ class PageStoreListing:
     """The listing functions above bound for one observed source
     (`observed.ListingAdapter`): its scope and exclusions applied to each page as the
     search answers it (`keep`), the store's errors read as the listing pass takes them
-    (`failure_of`), and the store's published rate."""
+    (`failure_of`), a copy read too soon after its revision read again (`refetch`), and
+    the store's published rate."""
 
     complete_enumeration: bool
     keep: Callable[[Mapping[str, Any]], bool]
@@ -312,6 +317,14 @@ class PageStoreListing:
         if notion.ends_turn(error):
             return observed.FetchFailure(reason, account_done=True, error=message)
         return observed.FetchFailure(reason, final=error.refused, error=message)
+
+    @staticmethod
+    def refetch(prior: Mapping[str, str], revision: str) -> bool:
+        """Whether a stored copy at `revision` is read again all the same: it was read
+        within `source_sync_notion.SETTLE_S` of that revision, whose stamp is coarser
+        than the store's edits, so a later edit may share it (`settled`), as the sync
+        judges a page it lists."""
+        return not pages.settled(revision, prior.get("read_at", ""))
 
     def item_id(self, address: str) -> str | None:
         return page_id_of(address)

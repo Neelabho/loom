@@ -3988,7 +3988,10 @@ one person, is held back unstored unless the source offers the single-presenter 
 and that presenter took it: the `single_presenter_offer` kind option, which an observed
 source alone takes, is on by default, and set false it holds every such item back
 whatever a presenter chose. A synced block whose content lives on another page is left
-out of an observed copy, since that page may be one only the fetching presenter opens.
+out of an observed copy, and a mention of a page or database reads `[a linked page]` in
+place of its title, since that page may be one only the fetching presenter opens. An
+item given up, such as a page past the size bound, is tried again only at a full listing
+(`LOOM_KNOWLEDGE_SOURCE_SYNC_FULL_INTERVAL_SECONDS`) or on a full sync request.
 Every pass brings each copy's list to its presenter set before it fetches anything: a
 copy whose item no presenter's current listing holds, or holds only held back, admits
 nobody from the next pass on, and is retired in the first pass whose fetches all fit its

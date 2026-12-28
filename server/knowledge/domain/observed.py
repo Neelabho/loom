@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -144,8 +144,11 @@ class ListingAdapter[C](Protocol):
     it opens (`list_for`), whether it opens one now (`lookup`), whether the kind reports an
     item private to one person (`private_to_one`; None: it cannot tell), the item as the
     kind's sync composes it (`fetch`), how a fetch's error reads (`failure_of`; None for
-    one the kind does not know, which waits as a failed fetch), and the upstream id an
-    address names (`item_id`, the id a stored copy keeps; None for an address of no item).
+    one the kind does not know, which waits as a failed fetch), whether a stored copy at
+    the listed revision is read again all the same (`refetch`, as the kind's sync judges
+    it: one read too soon after a stamp coarser than the upstream's edits), and the
+    upstream id an address names (`item_id`, the id a stored copy keeps; None for an
+    address of no item).
     `complete_enumeration`: a complete listing names every item the account opens, so an
     item's absence from it is evidence; otherwise only a lookup that answers False is.
     `page_size`: the items one listing request returns. `documented`: the store's
@@ -170,6 +173,8 @@ class ListingAdapter[C](Protocol):
     async def fetch(self, presenter_conn: C, address: str) -> NativeDocument: ...
 
     def failure_of(self, error: Exception) -> FetchFailure | None: ...
+
+    def refetch(self, prior: Mapping[str, str], revision: str) -> bool: ...
 
     def item_id(self, address: str) -> str | None: ...
 

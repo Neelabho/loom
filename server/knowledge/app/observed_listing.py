@@ -39,9 +39,10 @@ unread, which admits nobody, while no current listing holds the item or holds it
 held back; a copy whose revision changed takes only what its stored list and its set
 both admit until its fetch writes the set. Only then is each listed item synced as the
 kind's sync syncs it (`sync.sync_item`): a copy at the listed revision is skipped unless
-it is not searchable or marked to be fetched again, and every other item is fetched
-once, through the first presenter that listed it, and written as the kind's sync writes
-it, so the pass's bound stops fetches and never a list. A pass whose fetches all ran retires
+it is not searchable, marked to be fetched again or read too soon after its revision for
+the kind (`ListingAdapter.refetch`), and every other item is fetched once, through the
+first presenter that listed it, and written as the kind's sync writes it, so the pass's
+bound stops fetches and never a list. A pass whose fetches all ran retires
 every copy no current listing holds, or holds only held back: every copy once nobody
 presents. A listing of nothing where the last one listed items fails and stays out of
 the current listings, so it retires nothing. The presenter rows are written under the
@@ -289,9 +290,11 @@ async def turn(src: KnowledgeSource, state: dict[str, str], run: sync.Pass) -> s
     lists nothing and ends incomplete with ROLLOUT_NOTE: a process whose erasure knows
     neither listing table could erase a person, so no row of them is written."""
     result = sync.TurnResult()
-    result.full = True  # every pass reads the current listings whole
     async with mirror_turn.in_mirror(src, state) as (src, detail, _stamp):
         result.mirror = src.mirror
+        # Every pass reads the current listings and every copy whole; `full` is the
+        # periodic full interval, which gives each given-up item its one more try.
+        result.full = bool(detail.get("full")) or sync.full_due(detail)
         sync.start_waits(result, detail)
         if not await instances.fleet_at_cached(observed.LISTING_MIGRATION):
             result.complete = False
@@ -600,7 +603,7 @@ async def _write_rows(p: _Pass, changed: Mapping[str, store.PresenterRow]) -> No
             now = stored.get(person)
             if now is None or now.version != p.rows[person].version:
                 continue  # the person's own act wrote it since
-            rows.append(dataclasses.replace(row, version=max(time.time_ns(), now.version + 1)))
+            rows.append(dataclasses.replace(row, version=store.next_version(now)))
         await store.write(rows)
     # The rows as they stand now: the pass goes on from what a present or a stop wrote.
     p.rows = stored | {r.person: r for r in rows}
@@ -784,20 +787,28 @@ async def _sync_listed(
 ) -> bool:
     """Sync the listed item `a` as the kind's sync syncs each item it lists
     (`sync.sync_item`), its searchable stored copy (`copies`) the prior: a copy at the
-    listed revision is skipped, unless it is not searchable or is marked to be fetched
-    again (`sync.unchanged_copy`), its links queued when they are behind its text; any
-    other item is fetched once, through the first of its presenters whose account opens,
-    opened only then, and written with its presenter set (`target`). False when the turn
-    must stop listing."""
+    listed revision is skipped, unless it is not searchable, is marked to be fetched
+    again (`sync.unchanged_copy`) or the kind reads it again (`ListingAdapter.refetch`),
+    its links queued when they are behind its text; any other item is fetched once,
+    through the first of its presenters whose account opens, opened only then and only
+    while the pass's bound has room, and written with its presenter set (`target`).
+    False when the turn must stop listing."""
     item_id = p.adapter.item_id(a.address)
     if item_id is None:
         p.result.unconverted_for("no_address")
         return True
     prior = copies.get(item_id)
     f = {"id": item_id, "modifiedTime": _revision_of(a, prior)}
+    refetch = (
+        prior is not None
+        and prior["source_uri"] == uri
+        and p.adapter.refetch(prior, f["modifiedTime"])
+    )
     via: list[tuple[store.PresenterRow, CheckedAccess]] = []
 
     async def opened() -> str:
+        if p.run.spent():
+            return ""  # the item step stops on the bound before any account opens
         if (found := await _fetcher(p, a)) is None:
             return "settled"  # no presenter's account opens: the next pass tries again
         via.append(found)
@@ -808,7 +819,15 @@ async def _sync_listed(
         return await _fetched(p, f, a.address, uri, target, row, access)
 
     return await sync.sync_item(
-        p.src, f, uri, prior, p.run, p.result, fetch_and_write, before_fetch=opened
+        p.src,
+        f,
+        uri,
+        prior,
+        p.run,
+        p.result,
+        fetch_and_write,
+        before_fetch=opened,
+        refetch=refetch,
     )
 
 
@@ -1028,15 +1047,40 @@ async def require_cadence(src: KnowledgeSource, cadence_s: int) -> None:
     )
 
 
+def bounds_check(cadence_s: int) -> None:
+    """Refuse a cadence no observed source takes, whatever its presenters and rate: all a
+    new source, which has none yet, is checked against (`_refuse`, with a pass's interval
+    the smallest cadence it meets)."""
+    _refuse(cadence_s, cadence_floor_s(), rate_why="")
+
+
 def cadence_check(cadence_s: int, *, presenters: int, requests: int, rate_rps: float) -> None:
     """Refuse a cadence of an observed source with `presenters` presenters each sending
     `requests` requests a listing at `rate_rps` requests a second on their own accounts,
-    in the share of each cadence listings start in (`listing_share`): 422
-    `cadence_unmeetable` naming the smallest it meets (`source_draw.cadence_refusal`)
-    below the smallest its rate holds (`observed.smallest_cadence_s`) or a pass's
-    interval; 422 BAD_CONFIG `kind_options`, as every other kind option refusal, above
-    half the listing bound, past which each listing would stop admitting its presenter
-    before the next one."""
+    in the share of each cadence listings start in (`listing_share`), below the smallest
+    its rate holds (`observed.smallest_cadence_s`), or past the bounds (`_refuse`)."""
+    smallest = observed.smallest_cadence_s(
+        presenters=presenters,
+        requests=requests,
+        rate_rps=rate_rps,
+        floor_s=cadence_floor_s(),
+        share=listing_share(),
+    )
+    why = (
+        f"{presenters:,} presenters each sending {requests:,} requests a listing must fit "
+        "the rate budget of each presenter's own account, in the part of each sync "
+        "interval a pass's mirrored sources start in"
+    )
+    _refuse(cadence_s, smallest, rate_why=why)
+
+
+def _refuse(cadence_s: int, smallest: int, *, rate_why: str) -> None:
+    """Refuse `cadence_s` for an observed source that meets no cadence below `smallest`:
+    422 BAD_CONFIG `kind_options`, as every other kind option refusal, above half the
+    listing bound, past which each listing would stop admitting its presenter before the
+    next one; else 422 `cadence_unmeetable` naming `smallest` below it
+    (`source_draw.cadence_refusal`), bound by the rate (`rate_why`) while that is above a
+    pass's interval, else by the interval, since a listing runs in a sync pass."""
     ceiling = cadence_ceiling_s()
     if cadence_s > ceiling:
         raise BadConfigError(
@@ -1045,23 +1089,10 @@ def cadence_check(cadence_s: int, *, presenters: int, requests: int, rate_rps: f
             "their last listing stops admitting them",
             reason="kind_options",
         )
-    floor = cadence_floor_s()
-    smallest = observed.smallest_cadence_s(
-        presenters=presenters,
-        requests=requests,
-        rate_rps=rate_rps,
-        floor_s=floor,
-        share=listing_share(),
-    )
     if cadence_s >= smallest:
         return
-    if smallest > floor:
-        why = (
-            f"{presenters:,} presenters each sending {requests:,} requests a listing must fit "
-            "the rate budget of each presenter's own account, in the part of each sync "
-            "interval a pass's mirrored sources start in"
-        )
-        raise source_draw.cadence_refusal(smallest, f"listing_cadence_s: {why}", binds="rate")
+    if smallest > cadence_floor_s():
+        raise source_draw.cadence_refusal(smallest, f"listing_cadence_s: {rate_why}", binds="rate")
     why = "a listing runs in a sync pass (knowledge_source_sync_interval_seconds)"
     raise source_draw.cadence_refusal(smallest, f"listing_cadence_s: {why}", binds="turns")
 
@@ -1134,6 +1165,7 @@ __all__ = [
     "Waiting",
     "adapter_for",
     "bound_raises_ceiling",
+    "bounds_check",
     "cadence_ceiling_s",
     "cadence_check",
     "cadence_floor_s",

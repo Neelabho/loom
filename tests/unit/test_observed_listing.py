@@ -159,6 +159,7 @@ class Kind:
         )
 
     failure_of = staticmethod(notion_paths.PageStoreListing.failure_of)
+    refetch = staticmethod(notion_paths.PageStoreListing.refetch)
 
     def item_id(self, address: str) -> str | None:
         return _item_id(address)
@@ -383,13 +384,16 @@ def _edges(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
         turn: Any,
         fetch_and_write: Any,
         before_fetch: Any = None,
+        *,
+        refetch: bool = False,
         **_: Any,
     ) -> bool:
-        # As the sync's own: a current copy is skipped (`unchanged_copy`, the sync's own
-        # test); the kind's check before the fetch may settle an item; no fetch once the
-        # pass's bound is spent, each one taking one; a written item is the turn's.
+        # As the sync's own: a current copy is skipped unless the kind reads it again
+        # (`unchanged_copy`, the sync's own test); the kind's check before the fetch may
+        # settle an item; no fetch once the pass's bound is spent, each one taking one; a
+        # written item is the turn's.
         w.synced.append((uri, prior and prior["file_id"], str(f["modifiedTime"])))
-        if sync.unchanged_copy(prior, str(f["modifiedTime"]), uri):
+        if sync.unchanged_copy(prior, str(f["modifiedTime"]), uri, refetch=refetch):
             turn.unchanged += 1
             return True
         if before_fetch is not None and (settled := await before_fetch()):
@@ -444,18 +448,53 @@ def _pass(
     return result
 
 
+def _in_mirror(monkeypatch: pytest.MonkeyPatch, detail: dict[str, Any]) -> dict[str, bool]:
+    """The namespace's mirror, MIRROR, holding the source's sync state `detail` as it
+    stands at each turn's start; answers whether every live process runs the listing
+    migration, which a test may change."""
+    from server.knowledge.app import mirrors
+
+    fleet = {"at": True}
+
+    async def _ensure(org: str, namespace: str, **_: Any) -> str:
+        return MIRROR
+
+    async def _state(src: Any, mirror: str) -> dict[str, str]:
+        return {"detail": json.dumps(detail), "state_value": ""}
+
+    @contextlib.asynccontextmanager
+    async def _charged(*_: Any, **__: Any) -> AsyncIterator[None]:
+        yield
+
+    async def _fleet_at(migration: int) -> bool:
+        assert migration == observed.LISTING_MIGRATION
+        return fleet["at"]
+
+    monkeypatch.setattr(mirrors, "ensure_mirror", _ensure)
+    monkeypatch.setattr(sync, "mirror_state", _state)
+    monkeypatch.setattr(mirror_turn, "charged_to_mirror", _charged)
+    monkeypatch.setattr(instances, "fleet_at_cached", _fleet_at)
+    return fleet
+
+
 def _set_of(*people: str) -> access_list.AccessList:
     return access_list.AccessList(presenters=observed.presenter_set_id(people))
 
 
 def _copy(
-    n: int, revision: datetime = EDITED, presenters: tuple[str, ...] = (A,)
+    n: int,
+    revision: datetime = EDITED,
+    presenters: tuple[str, ...] = (A,),
+    read_after: timedelta = timedelta(days=1),
 ) -> dict[str, str]:
+    """A stored copy of page `n`, read `read_after` its revision: by default long after,
+    so it holds every edit of that revision."""
     return {
         "file_id": f"{n:032x}",
         "source_uri": domain.mirror_uri(_page(n), SID),
         "source_revision": revision.isoformat(),
         "access_json": access_list.to_json(_set_of(*presenters)),
+        "read_at": (revision + read_after).isoformat(),
     }
 
 
@@ -681,6 +720,76 @@ def test_a_current_copy_is_settled_by_the_sync_s_item_step_with_no_fetch(
     assert result.links_behind == [_uri(1)] and result.waits == {}
     assert result.unchanged == 1 and world.kind.calls == [] and world.opened == []
     assert world.retired_with == [{f"{1:032x}": _uri(1)}]
+
+
+def test_a_copy_read_too_soon_after_its_revision_is_fetched_again(world: World) -> None:
+    """Fails when a copy read within the page store's settle margin of its stamp is taken
+    as current: the stamp is coarser than the store's edits, so a later edit can share
+    it. A copy read 30 s after its stamp is fetched again at that revision; one read
+    120 s after is not."""
+    world.rows = {A: _complete(A, "old-a", timedelta(minutes=5), single_presenter_opt_in=True)}
+    world.listing = [
+        store.ListingRow(ORG, "support", SID, A, "old-a", _page(n), EDITED, EDITED) for n in (1, 2)
+    ]
+    world.copies = [
+        _copy(1, read_after=timedelta(seconds=30)),
+        _copy(2, read_after=timedelta(seconds=120)),
+    ]
+    result = _pass(world)
+    assert world.kind.requested(A) == [("fetch", _page(1))] and result.unchanged == 1
+
+
+def test_a_pass_with_no_room_for_a_fetch_opens_no_account(world: World) -> None:
+    """Fails when a pass whose document bound is spent opens the first lister's account,
+    a refresh of their credential and their standing's reads, for an item it then does
+    not fetch: an observed turn starts past the bound."""
+    world.rows = {A: _complete(A, "old-a", timedelta(minutes=5), single_presenter_opt_in=True)}
+    world.listing = [store.ListingRow(ORG, "support", SID, A, "old-a", _page(1), EDITED, EDITED)]
+    result = _pass(world, left=0)
+    assert world.opened == [] and world.kind.calls == [] and result.cut
+
+
+def test_a_given_up_item_is_not_fetched_again_at_its_revision_by_the_next_turn(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when every turn is a full listing: each one after a complete full listing
+    gives every given-up item one more try (`sync.start_waits`), so a page given up for
+    its size is fetched again every pass, each fetch spending one of the pass's document
+    bound. Turns through the real `start_waits` and item step, the sync state written
+    between them as a turn's end writes it: the first, a full listing, gives the page up,
+    and the next, before the full interval, leaves it unfetched. A full sync request
+    still tries it again."""
+    monkeypatch.setattr(sync, "sync_item", _SYNC_ITEM)
+
+    async def _free(src: Any, uri: str) -> bool:
+        return True  # no other writer holds the address, no exclusion names it
+
+    monkeypatch.setattr(sync, "_may_write", _free)
+    detail: dict[str, Any] = {}
+    _in_mirror(monkeypatch, detail)
+    world.rows = {A: _complete(A, "old-a", timedelta(hours=1), single_presenter_opt_in=True)}
+    world.kind.opens = {A: [ListedItem(_page(1), EDITED + timedelta(days=1))]}
+    world.kind.fetch_raises = {_page(1): notion_client.TooLarge("too large")}
+    world.copies = [_copy(1)]
+    unhomed = dataclasses.replace(WIKI, mirror="")
+
+    def one_turn(asked: dict[str, Any] | None = None) -> sync.TurnResult:
+        started = time.monotonic()
+        run = sync.Pass(budget=PassBudget(started, started + 600), left=1000)
+        state = {"detail": json.dumps(asked or {})}
+        result = asyncio.run(listing.turn(unhomed, state, run))
+        now = datetime.now(UTC).isoformat()
+        sync._record_turn(detail, result, now, transcribing=False)
+        if result.complete and result.full:
+            detail["full_listed_at"] = now  # as the mirror row records it
+        return result
+
+    first, second = one_turn(), one_turn()
+    assert world.kind.requested(A) == [("list", ""), ("fetch", _page(1))]
+    assert first.reasons == second.reasons == {"too_large": 1}
+    assert first.full and not second.full
+    one_turn({"full": True, "requested_at": datetime.now(UTC).isoformat()})
+    assert world.kind.requested(A)[2:] == [("fetch", _page(1))]
 
 
 def test_the_other_standings_are_read_once_the_pointers_are_written_and_while_time_lasts(
@@ -994,36 +1103,14 @@ def test_an_observed_source_s_turn_is_its_listing_pass_in_the_mirror(
     """The sync pass dispatches an observed source to its listing pass, which runs in its
     namespace's mirror: its copies, sets and state are the mirror's. With auth off no
     pass syncs it."""
-    from server.knowledge.app import mirrors
-
     unhomed = dataclasses.replace(WIKI, mirror="")
     seen: list[str] = []
-
-    async def _ensure(org: str, namespace: str, **_: Any) -> str:
-        return MIRROR
-
-    async def _state(src: Any, mirror: str) -> dict[str, str]:
-        detail = {listing.KIND_STATE: {"listed": 1, listing.STANDINGS_FROM: 2}}
-        return {"detail": json.dumps(detail), "state_value": ""}
-
-    @contextlib.asynccontextmanager
-    async def _charged(*_: Any, **__: Any) -> AsyncIterator[None]:
-        yield
 
     async def _run_pass(src: Any, run: Any, result: Any, *, standings_from: int) -> None:
         seen.append((src.mirror, standings_from))
 
-    fleet = {"at": True}
-
-    async def _fleet_at(migration: int) -> bool:
-        assert migration == observed.LISTING_MIGRATION
-        return fleet["at"]
-
-    monkeypatch.setattr(mirrors, "ensure_mirror", _ensure)
-    monkeypatch.setattr(sync, "mirror_state", _state)
-    monkeypatch.setattr(mirror_turn, "charged_to_mirror", _charged)
+    fleet = _in_mirror(monkeypatch, {listing.KIND_STATE: {"listed": 1, listing.STANDINGS_FROM: 2}})
     monkeypatch.setattr(listing, "run_pass", _run_pass)
-    monkeypatch.setattr(instances, "fleet_at_cached", _fleet_at)
     turn = sync._turn_of(unhomed)
     assert turn is listing.turn
     started = time.monotonic()

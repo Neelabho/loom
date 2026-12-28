@@ -580,6 +580,48 @@ async def test_a_fetch_leaves_out_a_synced_copy_whose_content_is_another_page_s(
     assert "original's page" in read.markdown
 
 
+def _mention(target: str, title: str) -> dict[str, Any]:
+    """A rich-text run mentioning a page or database: its text is the target's title as
+    the store answers it to the reading account."""
+    return {
+        "type": "mention",
+        "mention": {"type": target, target: {"id": oid(9, "6")}},
+        "plain_text": title,
+        "annotations": {},
+        "href": f"https://www.notion.so/{oid(9, '6').replace('-', '')}",
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_fetch_leaves_out_the_title_of_a_page_its_mention_names(fake: PageStore) -> None:
+    """Fails when an observed copy holds the title a page or database mention reads with:
+    the store answers it only to an account that opens the mentioned page, and the copy
+    is stored for every presenter of this one. Each mention reads with no title, in the
+    blocks and the properties alike, and is counted with the blocks left out; a mention of
+    a person keeps its text, and the sync under the integration's credential keeps every
+    title."""
+    _people(fake)
+    run = paragraph("See ")
+    run["paragraph"]["rich_text"] += [
+        _mention("page", "Acquisition plan"),
+        {**_mention("user", "Ada"), "mention": {"type": "user", "user": {"id": "u1"}}},
+    ]
+    fake.blocks[P] = [run]
+    fake.pages[P]["properties"]["Related"] = {
+        "type": "rich_text",
+        "rich_text": [_mention("database", "Board minutes")],
+    }
+    fetched = await notion_paths.fetch(X, _url(P))
+    assert "Acquisition plan" not in fetched.text and "Board minutes" not in fetched.text
+    assert f"See {kind.MENTION_LEFT_OUT}Ada" in fetched.text
+    assert f"Related: {kind.MENTION_LEFT_OUT}" in fetched.text
+    assert "notion.so" not in fetched.text
+    read = await pages.read_blocks(X, P, other_pages=False)
+    assert read.skipped == {pages.MENTION_SKIPPED: 1}
+    read = await pages.read_blocks(TOKEN, P)
+    assert "Acquisition plan" in read.markdown and read.skipped == {}
+
+
 @pytest.mark.asyncio
 async def test_a_page_the_person_cannot_open_now_is_neither_looked_up_nor_fetched(
     fake: PageStore,
